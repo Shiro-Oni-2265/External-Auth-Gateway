@@ -111,7 +111,8 @@ def test_reminder_enqueued_in_15_min_window(reminder_components):
         out = db.query(Outbox).filter_by(user_id=user_id).first()
         assert out is not None
         assert out.status == "pending"
-        assert f"reminder_{user_id}_{pair_id}" in out.dedup_key
+        assert out.dedup_key.startswith(f"reminder_{user_id}_")
+        assert meeting_start.strftime("%Y%m%d%H%M") in out.dedup_key
         assert "Họp Ban Giám Đốc" in out.payload
         assert "Phòng Boardroom" in out.payload
 
