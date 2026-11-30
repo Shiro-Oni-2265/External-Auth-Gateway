@@ -1,3 +1,4 @@
+import hashlib
 import html
 import logging
 from datetime import UTC, datetime, timedelta
@@ -40,6 +41,7 @@ class ReminderService:
 
         with self.session_factory() as db:
             active_pairs = db.query(CalendarPair).filter(CalendarPair.status == "synced").all()
+            seen_keys: set[str] = set()
 
             for pair in active_pairs:
                 user = db.query(User).filter_by(id=pair.user_id, active=True).first()
@@ -85,11 +87,16 @@ class ReminderService:
                 except ValueError:
                     continue
 
-                # Condition: now_utc <= start_dt_utc < fifteen_mins_ahead
+                # Condition: now_utc <= start_dt_utc <= fifteen_mins_ahead
                 if now_utc <= start_dt_utc <= fifteen_mins_ahead:
+                    norm_title = " ".join((event_data.get("name") or "Cuộc họp").casefold().split())
+                    title_sig = hashlib.sha256(norm_title.encode("utf-8")).hexdigest()[:12]
                     dedup_key = (
-                        f"reminder_{user.id}_{pair.id}_{start_dt_utc.strftime('%Y%m%d%H%M')}"
+                        f"reminder_{user.id}_{title_sig}_{start_dt_utc.strftime('%Y%m%d%H%M')}"
                     )
+                    if dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
                     existing_out = db.query(Outbox).filter_by(dedup_key=dedup_key).first()
                     if existing_out:
                         continue
