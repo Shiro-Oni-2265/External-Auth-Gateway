@@ -16,7 +16,7 @@ from app.calendar.normalize import (
     odoo_to_normalized,
 )
 from app.google.client import GoogleClient
-from app.models import CalendarPair, OdooCredential, SyncIntent, User
+from app.models import CalendarPair, GoogleConnection, OdooCredential, SyncIntent, User
 from app.odoo.client import OdooClient
 from app.security import decrypt_secret
 
@@ -536,35 +536,70 @@ class CalendarSyncService:
 
         return result
 
+    def _resolve_pair_google_account(self, db, user_id: int, pair: CalendarPair) -> GoogleConnection:
+        """Resolve and verify the GoogleConnection pinned to a CalendarPair (never defaulting to active account)."""
+        if pair.google_account_id is not None:
+            conn = db.get(GoogleConnection, pair.google_account_id)
+            if not conn or conn.user_id != user_id:
+                raise ValueError("Tài khoản Google của cặp lịch không thuộc chủ sở hữu hiện tại; vui lòng liên kết lại.")
+            if conn.status != "connected":
+                raise ValueError("Tài khoản Google gắn với cặp lịch này đã ngắt kết nối; vui lòng liên kết lại.")
+            if pair.google_subject and conn.google_sub != pair.google_subject:
+                raise ValueError("Google subject của tài khoản không khớp cặp lịch; vui lòng liên kết lại.")
+            return conn
+        # Legacy pair without google_account_id: resolve strictly by unique google_subject
+        if not pair.google_subject:
+            raise ValueError("Cặp lịch cũ thiếu thông tin tài khoản Google; vui lòng liên kết lại.")
+        matches = (
+            db.query(GoogleConnection)
+            .filter_by(user_id=user_id, google_sub=pair.google_subject, status="connected")
+            .all()
+        )
+        if len(matches) != 1:
+            raise ValueError("Không xác định duy nhất tài khoản Google cho cặp lịch cũ; vui lòng liên kết lại.")
+        pair.google_account_id = matches[0].id
+        db.commit()
+        return matches[0]
+
     def resolve_conflict(self, user_id: int, pair_id: int, source: str) -> None:
-        auth_data = self._get_user_secrets(user_id)
-        if not auth_data:
-            raise RuntimeError("User credentials not available.")
-
-        _, odoo_uid, partner_id, user_tz, odoo_secret, *_ = auth_data
-
         with self.session_factory() as db:
+            user = db.query(User).filter_by(id=user_id, active=True).first()
+            cred = db.query(OdooCredential).filter_by(user_id=user_id).first()
+            if not user or not cred:
+                raise RuntimeError("User credentials not available.")
+            odoo_uid = user.odoo_uid
+            user_tz = user.tz or "Asia/Bangkok"
+            odoo_secret = decrypt_secret(cred.encrypted_secret, self.encryption_key)
+
             pair = db.query(CalendarPair).filter_by(id=pair_id, user_id=user_id).first()
             if not pair:
                 raise ValueError("Calendar pair not found.")
+            pinned_conn = self._resolve_pair_google_account(db, user_id, pair)
+            pinned_account_id = pinned_conn.id
+            calendar_id = pair.google_calendar_id or "primary"
+            odoo_event_id = pair.odoo_event_id
+            google_event_id = pair.google_event_id
+            google_etag = pair.google_etag
 
         if source == "odoo":
-            # Keep Odoo version -> update Google
+            # Keep Odoo version -> update Google (pinned to pair's Google account)
             odoo_records = self.odoo_client.execute(
-                odoo_uid, odoo_secret, "calendar.event", "read", [[pair.odoo_event_id]]
+                odoo_uid, odoo_secret, "calendar.event", "read", [[odoo_event_id]]
             )
             norm = odoo_to_normalized(odoo_records[0], user_tz=user_tz)
             g_vals = normalized_to_google(norm)
             updated_g = self.google_client.update_calendar_event(
                 user_id=user_id,
-                calendar_id="primary",
-                event_id=pair.google_event_id,
+                calendar_id=calendar_id,
+                event_id=google_event_id,
                 event_data=g_vals,
-                etag=pair.google_etag,
+                etag=google_etag,
+                google_account_id=pinned_account_id,
             )
             new_fp = calculate_event_fingerprint(norm)
             with self.session_factory() as db:
-                p = db.query(CalendarPair).filter_by(id=pair_id).first()
+                p = db.query(CalendarPair).filter_by(id=pair_id, user_id=user_id).first()
+                p.google_account_id = pinned_account_id
                 p.odoo_fingerprint = new_fp
                 p.google_fingerprint = new_fp
                 p.google_etag = updated_g.get("etag")
@@ -573,22 +608,26 @@ class CalendarSyncService:
                 db.commit()
 
         elif source == "google":
-            # Keep Google version -> update Odoo
+            # Keep Google version -> update Odoo (pinned to pair's Google account)
             g_ev = self.google_client.get_calendar_event(
                 user_id=user_id,
-                calendar_id="primary",
-                event_id=pair.google_event_id,
+                calendar_id=calendar_id,
+                event_id=google_event_id,
+                google_account_id=pinned_account_id,
             )
             norm = google_to_normalized(g_ev, user_tz=user_tz)
             odoo_vals = normalized_to_odoo(norm, odoo_uid=odoo_uid)
             self.odoo_client.execute(
-                odoo_uid, odoo_secret, "calendar.event", "write", [[pair.odoo_event_id], odoo_vals]
+                odoo_uid, odoo_secret, "calendar.event", "write", [[odoo_event_id], odoo_vals]
             )
             new_fp = calculate_event_fingerprint(norm)
             with self.session_factory() as db:
-                p = db.query(CalendarPair).filter_by(id=pair_id).first()
+                p = db.query(CalendarPair).filter_by(id=pair_id, user_id=user_id).first()
+                p.google_account_id = pinned_account_id
                 p.odoo_fingerprint = new_fp
                 p.google_fingerprint = new_fp
+                if g_ev.get("etag"):
+                    p.google_etag = g_ev.get("etag")
                 p.status = "synced"
                 p.conflict_detail = None
                 db.commit()

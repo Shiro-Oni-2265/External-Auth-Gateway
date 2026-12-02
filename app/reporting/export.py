@@ -48,10 +48,12 @@ HEADERS = {
     "done_rate": "Tỷ lệ hoàn thành", "quotes_count": "Số báo giá", "quotes_value": "Giá trị báo giá",
     "confirmed_count": "Số đơn hoàn tất", "confirmed_value": "Doanh số thực tế",
     "res_name": "Tài liệu liên quan", "activity_type_id": "Loại hoạt động", "summary": "Tóm tắt / Nội dung",
+    "open_tasks_snapshot_count": "Đang mở (hiện trạng)", "report_scope_label": "Phân loại hiện trạng",
+    "currency_groups": "Số nhóm công ty / tiền tệ",
 }
-NUMBERS = {"untaxed", "tax", "total", "quantity", "reserved", "available", "net_untaxed", "net_tax", "net_total", "expected_revenue", "probability"}
+NUMBERS = {"untaxed", "tax", "total", "quantity", "reserved", "available", "net_untaxed", "net_tax", "net_total", "expected_revenue", "probability", "quotes_value", "confirmed_value"}
 DATES = {"invoice_date", "date_deadline", "date_order", "create_date", "write_date", "date_approve", "date_done", "scheduled_date", "validity_date", "date_closed", "date_open"}
-HIDDEN = {"is_total", "is_crm_total", "completion_known", "is_closed", "user_ids"}
+HIDDEN = {"is_total", "is_crm_total", "is_company_currency_total", "completion_known", "is_closed", "user_ids", "open_tasks_snapshot_label"}
 M2O = {"partner_id", "company_id", "currency_id", "user_id", "project_id", "stage_id", "team_id", "parent_id", "location_id", "location_dest_id"}
 STATES = {"posted": "Đã ghi nhận", "draft": "Nháp", "sale": "Đã xác nhận", "done": "Hoàn tất",
           "cancel": "Đã hủy", "sent": "Đã gửi", "purchase": "Đơn mua đã xác nhận", "to approve": "Chờ duyệt", "incoming": "Nhập kho", "outgoing": "Xuất kho", "internal": "Nội bộ", "lead": "Lead", "opportunity": "Cơ hội", "out_invoice": "Hóa đơn khách hàng", "out_refund": "Hoàn tiền khách hàng"}
@@ -328,33 +330,56 @@ def employee_weekly_chat_summary(result):
     acts_sec = sections_by_type.get("activities", {})
     act_stat = (acts_sec.get("summary") or [{}])[0]
     sales_sec = sections_by_type.get("sales", {})
-    sale_stat = (sales_sec.get("summary") or [{}])[0]
+    sale_summary_items = sales_sec.get("summary") or [{}]
+    sale_stat = sale_summary_items[0]
+    sale_groups = [item for item in sale_summary_items if item.get("is_company_currency_total")]
     crm_sec = sections_by_type.get("crm", {})
-    crm_stat = (crm_sec.get("summary") or [{}])[0]
+    crm_summary_items = crm_sec.get("summary") or [{}]
+    crm_stat = crm_summary_items[0]
+    crm_groups = [item for item in crm_summary_items if item.get("is_company_currency_total")]
 
     lines = [
         "📋 BÁO CÁO CÔNG VIỆC TUẦN CỦA NHÂN VIÊN",
         f"👤 Nhân viên: {profile.get('name', 'Chưa rõ')} | Chức danh: {profile.get('job_title', 'Chưa rõ')}",
         f"🏢 Phòng ban: {profile.get('department', 'Chưa rõ')} | Quản lý trực tiếp: {profile.get('manager', 'Chưa xác định')}",
-        f"📅 Kỳ báo cáo: {period_text(params)}",
+        f"📅 Kỳ báo cáo: {period_text(params)} (Múi giờ: {params.get('timezone', 'Asia/Bangkok')})",
         "",
         "📊 TỔNG HỢP CHỈ SỐ NHANH (KPIS):",
-        f"• Công việc dự án: {task_stat.get('done_count', 0)}/{task_stat.get('total_tasks', 0)} hoàn thành ({task_stat.get('done_rate', '0%')}) • Quá hạn: {task_stat.get('overdue_count', 0)} • Đang làm: {task_stat.get('inprogress_count', 0)}",
+        f"• Công việc dự án: {task_stat.get('done_count', 0)}/{task_stat.get('total_tasks', 0)} hoàn thành ({task_stat.get('done_rate', '0%')}) • Đang mở (hiện trạng): {task_stat.get('open_tasks_snapshot_count', task_stat.get('inprogress_count', 0) + task_stat.get('overdue_count', 0))} (Quá hạn: {task_stat.get('overdue_count', 0)} • Đang làm: {task_stat.get('inprogress_count', 0)})",
     ]
     if sale_stat.get("total_orders", 0) > 0:
-        lines.append(f"• Doanh số đơn bán: {Decimal(sale_stat.get('confirmed_value', 0)):,.2f} VNĐ ({sale_stat.get('confirmed_count', 0)} đơn chốt) • Báo giá nháp: {sale_stat.get('quotes_count', 0)}")
+        if sale_groups:
+            for g in sale_groups:
+                lines.append(
+                    f"• Doanh số đơn bán ({g['company']} / {g['currency']}): "
+                    f"{Decimal(str(g.get('confirmed_value', 0))):,.2f} {g['currency']} ({g.get('confirmed_count', 0)} đơn chốt) • "
+                    f"Báo giá nháp: {g.get('quotes_count', 0)} ({Decimal(str(g.get('quotes_value', 0))):,.2f} {g['currency']})"
+                )
+        else:
+            curr = sale_stat.get("currency", "")
+            lines.append(f"• Doanh số đơn bán: {Decimal(str(sale_stat.get('confirmed_value', 0))):,.2f} {curr} ({sale_stat.get('confirmed_count', 0)} đơn chốt) • Báo giá nháp: {sale_stat.get('quotes_count', 0)}")
     if crm_stat.get("total_leads", 0) > 0:
-        lines.append(f"• Cơ hội CRM: {crm_stat.get('total_leads', 0)} lead mới • Giá trị kỳ vọng: {Decimal(crm_stat.get('expected_revenue', 0)):,.2f} VNĐ")
+        if crm_groups:
+            for g in crm_groups:
+                lines.append(
+                    f"• Cơ hội CRM ({g['company']} / {g['currency']}): "
+                    f"{g.get('count', 0)} lead/cơ hội • Giá trị kỳ vọng: {Decimal(str(g.get('expected_revenue', 0))):,.2f} {g['currency']}"
+                )
+        else:
+            curr = crm_stat.get("currency", "")
+            lines.append(f"• Cơ hội CRM: {crm_stat.get('total_leads', 0)} lead mới • Giá trị kỳ vọng: {Decimal(str(crm_stat.get('expected_revenue', 0))):,.2f} {curr}")
     if act_stat.get("total_activities", 0) > 0:
         types_str = ", ".join(f"{k}: {v}" for k, v in act_stat.get("types", {}).items())
         lines.append(f"• Hoạt động lịch Odoo: {act_stat.get('total_activities', 0)} hoạt động ({types_str})")
 
     lines.append("")
-    lines.append("1. CHI TIẾT CÔNG VIỆC & DỰ ÁN (project.task):")
+    lines.append("1. CHI TIẾT CÔNG VIỆC & DỰ ÁN (project.task — Công việc đang mở là hiện trạng tại thời điểm truy vấn):")
     task_rows = tasks_sec.get("rows", [])
+    tz = ZoneInfo(params.get("timezone", "Asia/Bangkok"))
+    today_iso = datetime.now(tz).date().isoformat()
     if task_rows:
         done_list = [t for t in task_rows if t.get("is_closed") or t.get("state") in ("1_done", "done")]
-        overdue_list = [t for t in task_rows if not (t.get("is_closed") or t.get("state") in ("1_done", "done")) and str(t.get("date_deadline") or "")[:10] and str(t.get("date_deadline") or "")[:10] < date.today().isoformat()]
+        overdue_list = [t for t in task_rows if not (t.get("is_closed") or t.get("state") in ("1_done", "done")) and str(t.get("date_deadline") or "")[:10] and str(t.get("date_deadline") or "")[:10] < today_iso]
         inprog_list = [t for t in task_rows if t not in done_list and t not in overdue_list]
 
         if done_list:
@@ -365,7 +390,7 @@ def employee_weekly_chat_summary(result):
             if len(done_list) > 5:
                 lines.append(f"  ... và {len(done_list) - 5} công việc khác.")
         if inprog_list:
-            lines.append(f"⏳ Đang thực hiện ({len(inprog_list)}):")
+            lines.append(f"⏳ Đang mở — hiện trạng ({len(inprog_list)}):")
             for t in inprog_list[:5]:
                 tid = f"[{t['id']}] " if t.get("id") else ""
                 dl = f" (Hạn: {t['date_deadline']})" if t.get("date_deadline") else ""
@@ -373,7 +398,7 @@ def employee_weekly_chat_summary(result):
             if len(inprog_list) > 5:
                 lines.append(f"  ... và {len(inprog_list) - 5} công việc khác.")
         if overdue_list:
-            lines.append(f"⚠️ Quá hạn / Cần chú ý ({len(overdue_list)}):")
+            lines.append(f"⚠️ Quá hạn — hiện trạng ({len(overdue_list)}):")
             for t in overdue_list[:5]:
                 tid = f"[{t['id']}] " if t.get("id") else ""
                 lines.append(f"  - {tid}{t.get('name', '')} (Hạn: {t.get('date_deadline', 'Chưa rõ')})")
@@ -387,7 +412,8 @@ def employee_weekly_chat_summary(result):
         lines.append("2. ĐƠN HÀNG & BÁO GIÁ (sale.order):")
         for s in sales_sec.get("rows", [])[:5]:
             st = STATES.get(s.get("state"), s.get("state"))
-            lines.append(f"  - [{s.get('name')}] {label(s.get('partner_id'))}: {Decimal(str(s.get('amount_total', 0))):,.2f} ({st})")
+            curr = label(s.get("currency_id")) if s.get("currency_id") else ""
+            lines.append(f"  - [{s.get('name')}] {label(s.get('partner_id'))}: {Decimal(str(s.get('amount_total', 0))):,.2f} {curr} ({st})")
 
     lines.append("")
     lines.append("💡 NHẬN XÉT CỦA HỆ THỐNG DÀNH CHO QUẢN LÝ:")
@@ -399,9 +425,11 @@ def employee_weekly_chat_summary(result):
     if task_stat.get("overdue_count", 0) > 0:
         lines.append("• Quản lý nên kiểm tra các task quá hạn để hỗ trợ tháo gỡ vướng mắc.")
     if sale_stat.get("confirmed_count", 0) > 0:
-        lines.append(f"• Nhân viên có đóng góp doanh số thực tế: {Decimal(sale_stat.get('confirmed_value', 0)):,.2f} VNĐ trong kỳ.")
+        for g in sale_groups:
+            if g.get("confirmed_count", 0) > 0:
+                lines.append(f"• Nhân viên có đóng góp doanh số thực tế ({g['company']}): {Decimal(str(g.get('confirmed_value', 0))):,.2f} {g['currency']} trong kỳ.")
 
-    lines += ["", "Thời điểm lấy dữ liệu: " + result["finished_at"]]
+    lines += ["", "Thời điểm lấy dữ liệu: " + result["finished_at"], *result.get("warnings", [])]
     return "\n".join(lines)
 
 

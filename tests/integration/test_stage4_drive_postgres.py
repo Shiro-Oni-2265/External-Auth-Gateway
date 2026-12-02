@@ -18,6 +18,7 @@ from sqlalchemy.orm import sessionmaker
 
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from app.db import create_app_engine, normalize_db_url
 from app.models import Base, GoogleConnection, User
 from app.workspace.drive_retriever import DriveRetriever
@@ -32,12 +33,12 @@ def pg_schema():
         pytest.skip("Requires a disposable PostgreSQL instance with pgvector installed")
     url = make_url(normalize_db_url(raw_url))
     assert url.get_backend_name() == "postgresql"
-    root = create_app_engine(url.render_as_string(hide_password=False))
-    schema = f"stage4_{uuid4().hex}"
-    with root.begin() as db:
-        db.execute(text(f"CREATE SCHEMA {schema}"))
-    scoped = url.update_query_dict({"options": f"-csearch_path={schema},public"})
-    scoped_url = scoped.render_as_string(hide_password=False)
+    admin_url = url.set(database="postgres")
+    admin_engine = create_app_engine(admin_url.render_as_string(hide_password=False))
+    db_name = f"stage4_{uuid4().hex[:20]}"
+    with admin_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        conn.execute(text(f'CREATE DATABASE "{db_name}"'))
+    scoped_url = url.set(database=db_name).render_as_string(hide_password=False)
     engine = create_app_engine(scoped_url)
     config = Config("alembic.ini")
     config.set_main_option("sqlalchemy.url", scoped_url.replace("%", "%%"))
@@ -45,16 +46,27 @@ def pg_schema():
         yield config, engine
     finally:
         engine.dispose()
-        with root.begin() as db:
-            db.execute(text(f"DROP SCHEMA {schema} CASCADE"))
-        root.dispose()
+        with admin_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)'))
+        admin_engine.dispose()
 
 
 def test_stage4_migration_and_hybrid_search(pg_schema):
     config, engine = pg_schema
+    # Build historical schema at c7d8e9f0a1b2 (without post-c7d8e9f0a1b2 tables/columns)
+    post_c7_tables = {
+        "google_account_selections",
+        "quote_pdf_messages",
+        "quote_approval_deliveries",
+        "quotation_pdf_tokens",
+    }
     with engine.begin() as db:
         Base.metadata.create_all(
-            db, tables=[table for table in Base.metadata.sorted_tables if not table.name.startswith("drive_")]
+            db,
+            tables=[
+                table for table in Base.metadata.sorted_tables
+                if not table.name.startswith("drive_") and table.name not in post_c7_tables
+            ],
         )
         db.execute(text("ALTER TABLE google_connections DROP COLUMN link_version"))
         db.execute(text("""
@@ -125,7 +137,7 @@ def test_stage4_migration_and_hybrid_search(pg_schema):
 
 
 def test_stage4_fresh_database_bootstrap(pg_schema):
-    _, engine = pg_schema
+    config, engine = pg_schema
     environment = {
         **os.environ,
         "APP_ENV": "test",
@@ -135,8 +147,9 @@ def test_stage4_fresh_database_bootstrap(pg_schema):
     expected = {"drive_file_metadata", "drive_file_chunks", "drive_sync_checkpoints",
                 "drive_scan_candidates", "drive_permission_states"}
     assert expected <= set(inspect(engine).get_table_names())
+    expected_head = ScriptDirectory.from_config(config).get_current_head()
     with engine.connect() as db:
-        assert db.scalar(text("SELECT version_num FROM alembic_version")) == "e2f3a4b5c6d7"
+        assert db.scalar(text("SELECT version_num FROM alembic_version")) == expected_head
         assert db.scalar(text("SELECT count(*) FROM pg_extension WHERE extname = 'vector'")) == 1
 
 

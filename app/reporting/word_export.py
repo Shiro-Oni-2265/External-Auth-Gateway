@@ -198,25 +198,54 @@ def _activities(document, section):
 
 
 def _employee_sales(document, section):
-    summary = section["summary"][0] if section.get("summary") else {}
+    items = section.get("summary") or [{}]
+    summary = items[0]
+    groups = [item for item in items if item.get("is_company_currency_total")]
     _paragraph(document, f"Tổng số đơn và báo giá phụ trách: {summary.get('total_orders', 0)}")
-    _table(document, ["Chỉ tiêu", "Số lượng", "Giá trị"],
-           [
-               ["Báo giá đang xử lý (Draft / Sent)", str(summary.get("quotes_count", 0)), _money(summary.get("quotes_value", "0"))],
-               ["Đơn hàng đã chốt (Confirmed / Done)", str(summary.get("confirmed_count", 0)), _money(summary.get("confirmed_value", "0"))],
-           ],
-           [7.0, 4.0, 6.0], numeric=(1, 2))
+    if groups:
+        _table(
+            document,
+            ["Công ty", "Tiền tệ", "Báo giá", "Giá trị báo giá", "Đơn chốt", "Doanh số thực tế"],
+            [
+                [
+                    g["company"], g["currency"], str(g.get("quotes_count", 0)),
+                    _money(g.get("quotes_value", "0")), str(g.get("confirmed_count", 0)),
+                    _money(g.get("confirmed_value", "0")),
+                ]
+                for g in groups
+            ],
+            [4.0, 1.8, 1.8, 3.6, 1.8, 4.0],
+            numeric=(2, 3, 4, 5),
+        )
+    else:
+        _table(document, ["Chỉ tiêu", "Số lượng", "Giá trị"],
+               [
+                   ["Báo giá đang xử lý (Draft / Sent)", str(summary.get("quotes_count", 0)), _money(summary.get("quotes_value", "0"))],
+                   ["Đơn hàng đã chốt (Confirmed / Done)", str(summary.get("confirmed_count", 0)), _money(summary.get("confirmed_value", "0"))],
+               ],
+               [7.0, 4.0, 6.0], numeric=(1, 2))
 
 
 def _employee_crm(document, section):
-    summary = section["summary"][0] if section.get("summary") else {}
+    items = section.get("summary") or [{}]
+    summary = items[0]
+    groups = [item for item in items if item.get("is_company_currency_total")]
     _paragraph(document, f"Có {section['count']} cơ hội CRM đang phụ trách.")
-    _table(document, ["Chỉ tiêu", "Giá trị"],
-           [
-               ["Tổng số cơ hội / lead", str(summary.get("total_leads", section.get("count", 0)))],
-               ["Tổng giá trị kỳ vọng", _money(summary.get("expected_revenue", "0"))],
-           ],
-           [8.0, 9.0], numeric=(1,))
+    if groups:
+        _table(
+            document,
+            ["Công ty", "Tiền tệ", "Số cơ hội / lead", "Giá trị kỳ vọng"],
+            [[g["company"], g["currency"], str(g.get("count", 0)), _money(g.get("expected_revenue", "0"))] for g in groups],
+            [5.5, 2.5, 3.0, 6.0],
+            numeric=(2, 3),
+        )
+    else:
+        _table(document, ["Chỉ tiêu", "Giá trị"],
+               [
+                   ["Tổng số cơ hội / lead", str(summary.get("total_leads", section.get("count", 0)))],
+                   ["Tổng giá trị kỳ vọng", _money(summary.get("expected_revenue", "0"))],
+               ],
+               [8.0, 9.0], numeric=(1,))
 
 
 def _crm(document, section):

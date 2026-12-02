@@ -18,15 +18,44 @@ from app.workspace.worker import WorkspaceWorker
 
 @pytest.fixture
 def pg_engine():
-    url = os.environ.get("STAGE2_POSTGRES_TEST_URL")
-    if not url:
+    import subprocess
+    import sys
+    import uuid
+    from sqlalchemy import text
+    from sqlalchemy.engine import make_url
+    from app.db import normalize_db_url
+
+    raw_url = os.environ.get("STAGE2_POSTGRES_TEST_URL")
+    if not raw_url:
         pytest.skip("Requires disposable PostgreSQL database bootstrapped by app.db_bootstrap")
-    engine = create_app_engine(url)
+    url = make_url(normalize_db_url(raw_url))
+    assert url.get_backend_name() == "postgresql"
+    admin_engine = create_app_engine(url.set(database="postgres").render_as_string(hide_password=False))
+    db_name = f"stage2_{uuid.uuid4().hex[:20]}"
+    with admin_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        conn.execute(text(f'CREATE DATABASE "{db_name}"'))
+    isolated_url = url.set(database=db_name).render_as_string(hide_password=False)
+    subprocess.run(
+        [sys.executable, "-m", "app.db_bootstrap"],
+        env={**os.environ, "APP_ENV": "test", "DATABASE_URL": isolated_url},
+        check=True,
+        timeout=30,
+    )
+    old_env = os.environ.get("STAGE2_POSTGRES_TEST_URL")
+    os.environ["STAGE2_POSTGRES_TEST_URL"] = isolated_url
+    engine = create_app_engine(isolated_url)
     try:
         assert engine.dialect.name == "postgresql"
         yield engine
     finally:
         engine.dispose()
+        if old_env is None:
+            os.environ.pop("STAGE2_POSTGRES_TEST_URL", None)
+        else:
+            os.environ["STAGE2_POSTGRES_TEST_URL"] = old_env
+        with admin_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)'))
+        admin_engine.dispose()
 
 
 def test_postgres_advisory_slots_are_shared(pg_engine):
@@ -190,10 +219,23 @@ async def main():
         body = json.loads(request.content)
         Path(os.environ['STAGE2_FIXTURE_OUTPUT']).write_text(json.dumps(body), encoding='utf-8')
         assert body['result']['files'][0]['name'] == 'Kho.txt'
+        agent_env = {
+            **os.environ,
+            'APP_ENV': 'development',
+            'GATEWAY_BASE_URL': 'http://gateway.invalid',
+            'INTEGRATION_MODE': 'gateway',
+            'GEMINI_API_KEY': '',
+            'GROQ_API_KEY': '',
+            'OPENAI_API_KEY': '',
+        }
         output = subprocess.run([os.environ['STAGE2_AGENT_PYTHON'], '-c', os.environ['STAGE2_AGENT_SCRIPT']],
-                                input=request.content, capture_output=True, timeout=20,
-                                cwd=os.environ['STAGE2_AGENT_DIR'])
-        assert output.returncode == 0, output.stderr.decode(errors='replace')
+                                input=request.content, capture_output=True, timeout=25,
+                                cwd=os.environ['STAGE2_AGENT_DIR'], env=agent_env)
+        assert output.returncode == 0, (
+            f"Agent callback subprocess failed (rc={output.returncode})\n"
+            f"STDOUT:\n{output.stdout.decode(errors='replace')}\n"
+            f"STDERR:\n{output.stderr.decode(errors='replace')}"
+        )
         return httpx.Response(200, json=json.loads(output.stdout))
     worker = WorkspaceWorker(Settings(APP_ENV='test', ENCRYPTION_KEY=os.environ['STAGE2_FIXTURE_KEY'],
                                        AI_AGENT_BASE_URL='http://agent.invalid', GATEWAY_TO_AGENT_SECRET='g' * 40,

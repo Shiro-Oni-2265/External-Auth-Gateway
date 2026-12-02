@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from app.models import CalendarPair, OdooCredential, Outbox, TelegramConnection, User
@@ -13,6 +14,40 @@ from app.security import decrypt_secret, ensure_utc
 from app.telegram.client import BotBlockedError, RateLimitError, TelegramClient
 
 _logger = logging.getLogger(__name__)
+OUTBOX_SENDING_LEASE_SECONDS = 120
+
+
+def enqueue_approval_notice(
+    session_factory: sessionmaker,
+    *,
+    user_id: int,
+    event_key: str,
+    payload: str,
+    binding_id: str | None = None,
+    now_utc: datetime | None = None,
+) -> bool:
+    """Enqueue a durable approval notification with unique event_key deduplication."""
+    now = ensure_utc(now_utc or datetime.now(UTC))
+    dedup_key = f"approval:{event_key}"
+    with session_factory() as db:
+        if db.query(Outbox).filter_by(dedup_key=dedup_key).first():
+            return False
+        db.add(Outbox(
+            user_id=user_id,
+            dedup_key=dedup_key,
+            message_type="approval_notice",
+            binding_id=binding_id,
+            payload=payload,
+            status="pending",
+            attempts=0,
+            next_attempt_at=now,
+        ))
+        try:
+            db.commit()
+            return True
+        except IntegrityError:
+            db.rollback()
+            return False
 
 
 class ReminderService:
@@ -140,56 +175,96 @@ class ReminderService:
     def deliver_due(self, now_utc: datetime) -> int:
         now_utc = ensure_utc(now_utc)
         delivered_count = 0
+        stale_cutoff = now_utc - timedelta(seconds=OUTBOX_SENDING_LEASE_SECONDS)
 
         with self.session_factory() as db:
-            pending_items = (
-                db.query(Outbox)
+            # 1. Sweep crashed/stale in-flight 'sending' rows to 'delivery_unknown' (never blindly resend).
+            db.query(Outbox).filter(
+                Outbox.status == "sending",
+                Outbox.updated_at <= stale_cutoff,
+            ).update({"status": "delivery_unknown", "updated_at": now_utc}, synchronize_session=False)
+            db.commit()
+
+            candidate_ids = [
+                row[0]
+                for row in db.query(Outbox.id)
                 .filter(
-                    Outbox.status.in_(["pending", "sending"]),
+                    Outbox.status == "pending",
                     Outbox.next_attempt_at <= now_utc,
                 )
+                .order_by(Outbox.next_attempt_at.asc(), Outbox.id.asc())
                 .limit(50)
                 .all()
-            )
+            ]
 
-            for item in pending_items:
+        for item_id in candidate_ids:
+            # 2. Conditional UPDATE claim so at most one worker ever sends a given outbox row.
+            with self.session_factory() as db:
+                claimed = (
+                    db.query(Outbox)
+                    .filter(Outbox.id == item_id, Outbox.status == "pending")
+                    .update({"status": "sending", "updated_at": now_utc}, synchronize_session=False)
+                )
+                db.commit()
+                if not claimed:
+                    continue
+                item = db.get(Outbox, item_id)
+                if not item:
+                    continue
+                # 3. Re-verify recipient Telegram connection & binding right before delivery.
                 conn = (
                     db.query(TelegramConnection)
                     .filter_by(user_id=item.user_id, status="connected")
                     .first()
                 )
-                if not conn or not conn.private_chat_id:
+                if not conn or not conn.private_chat_id or (item.binding_id and conn.binding_id != item.binding_id):
                     item.status = "failed"
+                    item.updated_at = now_utc
+                    db.commit()
                     continue
+                chat_id = conn.private_chat_id
+                payload_text = item.payload
+                user_id = item.user_id
 
-                item.status = "sending"
-                db.commit()
-
-                try:
-                    self.telegram_client.send_message(
-                        chat_id=conn.private_chat_id,
-                        text=item.payload,
+            # 4. Dispatch outside DB lock; handle outcomes strictly without blind retries.
+            try:
+                self.telegram_client.send_message(
+                    chat_id=chat_id,
+                    text=payload_text,
+                )
+                with self.session_factory() as db:
+                    db.query(Outbox).filter(Outbox.id == item_id, Outbox.status == "sending").update(
+                        {"status": "sent", "updated_at": now_utc}, synchronize_session=False
                     )
-                    item.status = "sent"
-                    delivered_count += 1
-                except BotBlockedError:
-                    _logger.warning(
-                        f"Bot blocked by user {item.user_id}. Marking connection blocked."
+                    db.commit()
+                delivered_count += 1
+            except BotBlockedError:
+                _logger.warning(f"Bot blocked by user {user_id}. Marking connection blocked.")
+                with self.session_factory() as db:
+                    db.query(TelegramConnection).filter_by(user_id=user_id).update(
+                        {"status": "blocked"}, synchronize_session=False
                     )
-                    conn.status = "blocked"
-                    item.status = "failed"
-                except RateLimitError as e:
-                    item.status = "pending"
-                    item.attempts += 1
-                    item.next_attempt_at = now_utc + timedelta(seconds=e.retry_after)
-                except Exception as e:
-                    _logger.error(f"Error sending outbox item {item.id}: {e}")
-                    item.attempts += 1
-                    item.status = "delivery_unknown"
-                    # Exponential backoff with ceiling
-                    backoff = min(30 * (2 ** min(item.attempts, 5)), 900)
-                    item.next_attempt_at = now_utc + timedelta(seconds=backoff)
-
-                db.commit()
+                    db.query(Outbox).filter(Outbox.id == item_id, Outbox.status == "sending").update(
+                        {"status": "failed", "updated_at": now_utc}, synchronize_session=False
+                    )
+                    db.commit()
+            except RateLimitError as e:
+                with self.session_factory() as db:
+                    row = db.get(Outbox, item_id)
+                    if row and row.status == "sending":
+                        row.status = "pending"
+                        row.attempts += 1
+                        row.next_attempt_at = now_utc + timedelta(seconds=e.retry_after)
+                        row.updated_at = now_utc
+                        db.commit()
+            except Exception as e:
+                _logger.error(f"Error sending outbox item {item_id}: {e}")
+                with self.session_factory() as db:
+                    row = db.get(Outbox, item_id)
+                    if row and row.status == "sending":
+                        row.attempts += 1
+                        row.status = "delivery_unknown"
+                        row.updated_at = now_utc
+                        db.commit()
 
         return delivered_count

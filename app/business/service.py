@@ -4,6 +4,7 @@ import copy
 import math
 import re
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo
 
@@ -211,8 +212,18 @@ class BusinessService:
                 row = exact[0]
                 move_fields = ('product_id', 'name', 'product_uom_qty', 'quantity', 'product_uom', 'state', 'returned_move_ids')
                 move_ids = row.get('move_ids', [])
-                row['moves'] = [self.record('stock.move', mid, move_fields) for mid in move_ids[:30]]
-                ml_fields = ('product_id', 'quantity', 'qty_done', 'lot_id', 'move_id', 'picked')
+                moves = [self.record('stock.move', mid, move_fields) for mid in move_ids[:30]]
+                for mv in moves:
+                    done_qty = mv.get('quantity') if mv.get('quantity') is not None else (mv.get('product_uom_qty') or 0)
+                    returned = 0.0
+                    for ret_id in mv.get('returned_move_ids') or []:
+                        ret_mv = self.record('stock.move', ret_id, ['quantity', 'product_uom_qty', 'state'])
+                        if ret_mv.get('state') != 'cancel':
+                            returned += float(ret_mv.get('quantity') if ret_mv.get('quantity') is not None else (ret_mv.get('product_uom_qty') or 0))
+                    mv['returned_quantity'] = returned
+                    mv['returnable_quantity'] = max(0.0, float(done_qty) - returned)
+                row['moves'] = moves
+                ml_fields = ('product_id', 'quantity', 'qty_done', 'lot_id', 'move_id', 'product_uom_id', 'picked')
                 ml_ids = row.get('move_line_ids', [])
                 row['move_lines'] = [self.record('stock.move.line', mlid, ml_fields) for mlid in ml_ids[:50]]
         return {'status': 'ok', 'kind': kind, 'items': items[:20], 'has_more': len(items) > 20}
@@ -843,6 +854,10 @@ class BusinessService:
         def mark(stage, data):
             if checkpoint:
                 checkpoint(stage, data)
+        before_line_ids = set()
+        if definition.kind == 'update' and model in ('sale.order', 'purchase.order') and row:
+            before_row = self.record(model, row['id'], ['order_line'], track=False)
+            before_line_ids = set(before_row.get('order_line') or [])
         if definition.kind == 'create':
             result_id = self.ctx.call(model, 'create', [values])
             mark('created', {'model': model, 'id': result_id})
@@ -892,11 +907,120 @@ class BusinessService:
                 actual, value = sorted(actual or []), sorted(value[0][2])
             if actual != value:
                 differences.append(key)
-        if differences:
-            return {'status': 'check_required', 'action': action, 'record': record, 'message': 'Odoo đã xử lý nhưng có giá trị khác bản xem trước: ' + ', '.join(differences) + '. Cần kiểm tra; không tự sửa lại.'}
+        line_diffs = []
+        if model in ('sale.order', 'purchase.order') and 'order_line' in values:
+            line_diffs = self._verify_order_lines(model, record, values['order_line'], before_line_ids)
+        if differences or line_diffs:
+            if line_diffs:
+                mark('readback_mismatch', {
+                    'model': model, 'id': result_id,
+                    'header_differences': differences,
+                    'line_differences': line_diffs,
+                    'actual_lines': record.get('lines', []),
+                })
+            diff_names = list(differences) + [f"line:{d.get('line_id')}.{d.get('field')}" for d in line_diffs]
+            return {
+                'status': 'check_required', 'action': action, 'record': record,
+                'differences': line_diffs if line_diffs else differences,
+                'evidence': {'header_differences': differences, 'line_differences': line_diffs, 'actual_lines': record.get('lines', [])},
+                'message': 'Odoo đã xử lý nhưng có giá trị khác bản xem trước: ' + ', '.join(diff_names) + '. Cần kiểm tra; không tự sửa lại.',
+            }
         if action == 'business.purchases.confirm' and record.get('state') == 'to approve':
             return {'status': 'awaiting_approval', 'action': action, 'record': record, 'message': 'Đơn mua đã được đưa vào bước chờ duyệt; chưa coi là đã duyệt.'}
         return {'status': 'completed', 'action': action, 'record': record, 'message': 'Odoo đã thực hiện; dữ liệu dưới đây được đọc lại.'}
+
+    def _verify_order_lines(self, model, record, commands, before_line_ids):
+        line_model = 'sale.order.line' if model == 'sale.order' else 'purchase.order.line'
+        line_meta = self.schema(line_model)
+        qty_field = 'product_uom_qty' if model == 'sale.order' else 'product_qty'
+        uom_field = 'product_uom_id' if 'product_uom_id' in line_meta else 'product_uom'
+        tax_field = next((n for n in ('tax_ids', 'tax_id' if model == 'sale.order' else 'taxes_id') if n in line_meta), None)
+        read_fields = [f for f in ('id', 'order_id', 'product_id', 'name', qty_field, uom_field, 'price_unit', tax_field, 'discount', 'date_planned', 'customer_lead') if f and f in line_meta]
+        live_ids = list(record.get('order_line') or [])
+        actual_lines = self.ctx.call(line_model, 'search_read', [[('id', 'in', live_ids)]], {'fields': read_fields}) if live_ids else []
+        record['lines'] = actual_lines
+        actual_by_id = {ln['id']: ln for ln in actual_lines}
+
+        # Precision from Odoo currency & UoM
+        curr_rounding = Decimal('0.01')
+        curr_id = identity(record.get('currency_id'))
+        if curr_id:
+            try:
+                currs = self.ctx.call('res.currency', 'read', [[curr_id]], {'fields': ['rounding']})
+                if currs and currs[0].get('rounding'):
+                    curr_rounding = Decimal(str(currs[0]['rounding']))
+            except Exception:
+                pass
+        uom_ids = sorted({identity(ln.get(uom_field)) for ln in actual_lines if identity(ln.get(uom_field))})
+        uom_roundings = {}
+        if uom_ids:
+            try:
+                uoms = self.ctx.call('uom.uom', 'read', [uom_ids], {'fields': ['rounding']})
+                for u in uoms or []:
+                    if u.get('id') and u.get('rounding'):
+                        uom_roundings[u['id']] = Decimal(str(u['rounding']))
+            except Exception:
+                pass
+
+        diffs = []
+
+        def compare_line(line_id, expected_vals, actual_line):
+            line_uom = identity(actual_line.get(uom_field)) or expected_vals.get(uom_field)
+            qty_tol = uom_roundings.get(line_uom, Decimal('0.01'))
+            for field, exp in expected_vals.items():
+                if field not in actual_line:
+                    continue
+                act = actual_line.get(field)
+                if field in ('product_id', uom_field):
+                    if identity(act) != exp:
+                        diffs.append({'line_id': line_id, 'field': field, 'expected': exp, 'actual': identity(act)})
+                elif field == tax_field and isinstance(exp, list) and exp and exp[0][0] == 6:
+                    if sorted(act or []) != sorted(exp[0][2]):
+                        diffs.append({'line_id': line_id, 'field': field, 'expected': sorted(exp[0][2]), 'actual': sorted(act or [])})
+                elif field == qty_field:
+                    if abs(Decimal(str(act or 0)) - Decimal(str(exp or 0))) > qty_tol:
+                        diffs.append({'line_id': line_id, 'field': field, 'expected': exp, 'actual': act})
+                elif field == 'price_unit':
+                    if abs(Decimal(str(act or 0)) - Decimal(str(exp or 0))) > curr_rounding:
+                        diffs.append({'line_id': line_id, 'field': field, 'expected': exp, 'actual': act})
+                elif field == 'discount':
+                    if abs(Decimal(str(act or 0)) - Decimal(str(exp or 0))) > Decimal('0.01'):
+                        diffs.append({'line_id': line_id, 'field': field, 'expected': exp, 'actual': act})
+                elif field == 'customer_lead':
+                    if abs(Decimal(str(act or 0)) - Decimal(str(exp or 0))) > Decimal('0.01'):
+                        diffs.append({'line_id': line_id, 'field': field, 'expected': exp, 'actual': act})
+                elif field == 'date_planned':
+                    if str(act or '')[:19] != str(exp or '')[:19]:
+                        diffs.append({'line_id': line_id, 'field': field, 'expected': exp, 'actual': act})
+                elif act != exp:
+                    diffs.append({'line_id': line_id, 'field': field, 'expected': exp, 'actual': act})
+
+        create_cmds = []
+        for cmd in commands:
+            op = cmd[0]
+            if op == 2:
+                lid = cmd[1]
+                if lid in actual_by_id:
+                    diffs.append({'line_id': lid, 'field': 'removed', 'expected': 'deleted', 'actual': 'still_present'})
+            elif op == 1:
+                lid, exp_vals = cmd[1], cmd[2]
+                if lid not in actual_by_id:
+                    diffs.append({'line_id': lid, 'field': 'exists', 'expected': 'present', 'actual': 'missing'})
+                else:
+                    compare_line(lid, exp_vals, actual_by_id[lid])
+            elif op == 0:
+                create_cmds.append(cmd[2])
+
+        if create_cmds:
+            created_ids = sorted(lid for lid in live_ids if lid not in before_line_ids)
+            if len(created_ids) != len(create_cmds):
+                diffs.append({'line_id': None, 'field': 'created_line_count', 'expected': len(create_cmds), 'actual': len(created_ids)})
+            for lid, exp_vals in zip(created_ids, create_cmds, strict=False):
+                if lid not in actual_by_id:
+                    diffs.append({'line_id': lid, 'field': 'exists', 'expected': 'present', 'actual': 'missing'})
+                else:
+                    compare_line(lid, exp_vals, actual_by_id[lid])
+        return diffs
 
     def readback(self, model, record_id, extra_fields=None):
         meta = self.schema(model)

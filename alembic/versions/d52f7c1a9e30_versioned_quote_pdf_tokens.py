@@ -10,28 +10,31 @@ depends_on = None
 
 
 def upgrade():
-    op.create_table(
-        "quotation_pdf_tokens",
-        sa.Column("token", sa.String(24), primary_key=True),
-        sa.Column("role", sa.String(16), nullable=False),
-        sa.Column("user_id", sa.Integer(), nullable=False),
-        sa.Column("tenant", sa.String(500), nullable=False),
-        sa.Column("database", sa.String(250), nullable=False),
-        sa.Column("chat_id", sa.BigInteger(), nullable=False),
-        sa.Column("telegram_binding_id", sa.String(128), nullable=False),
-        sa.Column("order_id", sa.Integer(), nullable=False),
-        sa.Column("order_name", sa.String(128), nullable=False),
-        sa.Column("company_id", sa.Integer(), nullable=False),
-        sa.Column("order_version", sa.String(64), nullable=False),
-        sa.Column("message_id", sa.Integer(), nullable=True),
-        sa.Column("requester_user_id", sa.Integer(), nullable=True),
-        sa.Column("requester_chat_id", sa.BigInteger(), nullable=True),
-        sa.Column("requester_binding_id", sa.String(128), nullable=True),
-        sa.Column("active", sa.Integer(), nullable=False),
-        sa.Column("created_at", sa.Float(), nullable=False),
-    )
-    op.create_index("ix_quotation_pdf_tokens_user_id", "quotation_pdf_tokens", ["user_id"])
-    op.create_index("ix_quotation_pdf_tokens_order_id", "quotation_pdf_tokens", ["order_id"])
+    bind = op.get_bind()
+    tables = set(sa.inspect(bind).get_table_names())
+    if "quotation_pdf_tokens" not in tables:
+        op.create_table(
+            "quotation_pdf_tokens",
+            sa.Column("token", sa.String(24), primary_key=True),
+            sa.Column("role", sa.String(16), nullable=False),
+            sa.Column("user_id", sa.Integer(), nullable=False),
+            sa.Column("tenant", sa.String(500), nullable=False),
+            sa.Column("database", sa.String(250), nullable=False),
+            sa.Column("chat_id", sa.BigInteger(), nullable=False),
+            sa.Column("telegram_binding_id", sa.String(128), nullable=False),
+            sa.Column("order_id", sa.Integer(), nullable=False),
+            sa.Column("order_name", sa.String(128), nullable=False),
+            sa.Column("company_id", sa.Integer(), nullable=False),
+            sa.Column("order_version", sa.String(64), nullable=False),
+            sa.Column("message_id", sa.Integer(), nullable=True),
+            sa.Column("requester_user_id", sa.Integer(), nullable=True),
+            sa.Column("requester_chat_id", sa.BigInteger(), nullable=True),
+            sa.Column("requester_binding_id", sa.String(128), nullable=True),
+            sa.Column("active", sa.Integer(), nullable=False),
+            sa.Column("created_at", sa.Float(), nullable=False),
+        )
+        op.create_index("ix_quotation_pdf_tokens_user_id", "quotation_pdf_tokens", ["user_id"])
+        op.create_index("ix_quotation_pdf_tokens_order_id", "quotation_pdf_tokens", ["order_id"])
 
 
 def downgrade():

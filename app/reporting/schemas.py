@@ -87,7 +87,7 @@ class ReportRequest(TelegramScope):
                         "quotations": {"customer", "salesperson"}, "purchases": {"supplier", "salesperson"},
                         "purchase_rfqs": {"supplier", "salesperson"}, "crm": {"stage"}, "contacts": {"company"},
                         "transfers": {"operation"}}
-        if self.group_by and self.group_by not in valid_groups[self.report_type]:
+        if self.group_by and self.group_by not in valid_groups.get(self.report_type, set()):
             raise ValueError("Cách nhóm không phù hợp với loại báo cáo.")
         return self
 
