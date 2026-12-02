@@ -10,38 +10,42 @@ depends_on = None
 
 
 def upgrade():
-    op.create_table(
-        "quote_pdf_messages",
-        sa.Column("token", sa.String(32), primary_key=True),
-        sa.Column("user_id", sa.Integer(), nullable=False),
-        sa.Column("tenant", sa.String(500), nullable=False),
-        sa.Column("database", sa.String(250), nullable=False),
-        sa.Column("order_id", sa.Integer(), nullable=False),
-        sa.Column("company_id", sa.Integer(), nullable=False),
-        sa.Column("version", sa.String(64), nullable=False),
-        sa.Column("telegram_user_id", sa.BigInteger(), nullable=False),
-        sa.Column("chat_id", sa.BigInteger(), nullable=False),
-        sa.Column("binding_id", sa.String(64), nullable=False),
-        sa.Column("message_id", sa.Integer(), nullable=True),
-        sa.Column("created_at", sa.Float(), nullable=False),
-    )
-    op.create_table(
-        "quote_approval_deliveries",
-        sa.Column("token", sa.String(32), primary_key=True),
-        sa.Column("pdf_token", sa.String(32), nullable=False),
-        sa.Column("rule_id", sa.Integer(), nullable=False),
-        sa.Column("approver_user_id", sa.Integer(), nullable=False),
-        sa.Column("order_id", sa.Integer(), nullable=False),
-        sa.Column("company_id", sa.Integer(), nullable=False),
-        sa.Column("version", sa.String(64), nullable=False),
-        sa.Column("chat_id", sa.BigInteger(), nullable=False),
-        sa.Column("telegram_user_id", sa.BigInteger(), nullable=False),
-        sa.Column("binding_id", sa.String(64), nullable=False),
-        sa.Column("message_id", sa.Integer(), nullable=True),
-        sa.Column("status", sa.String(24), nullable=False),
-        sa.Column("feedback_text", sa.Text(), nullable=True),
-        sa.Column("created_at", sa.Float(), nullable=False),
-    )
+    bind = op.get_bind()
+    tables = set(sa.inspect(bind).get_table_names())
+    if "quote_pdf_messages" not in tables:
+        op.create_table(
+            "quote_pdf_messages",
+            sa.Column("token", sa.String(32), primary_key=True),
+            sa.Column("user_id", sa.Integer(), nullable=False),
+            sa.Column("tenant", sa.String(500), nullable=False),
+            sa.Column("database", sa.String(250), nullable=False),
+            sa.Column("order_id", sa.Integer(), nullable=False),
+            sa.Column("company_id", sa.Integer(), nullable=False),
+            sa.Column("version", sa.String(64), nullable=False),
+            sa.Column("telegram_user_id", sa.BigInteger(), nullable=False),
+            sa.Column("chat_id", sa.BigInteger(), nullable=False),
+            sa.Column("binding_id", sa.String(64), nullable=False),
+            sa.Column("message_id", sa.Integer(), nullable=True),
+            sa.Column("created_at", sa.Float(), nullable=False),
+        )
+    if "quote_approval_deliveries" not in tables:
+        op.create_table(
+            "quote_approval_deliveries",
+            sa.Column("token", sa.String(32), primary_key=True),
+            sa.Column("pdf_token", sa.String(32), nullable=False),
+            sa.Column("rule_id", sa.Integer(), nullable=False),
+            sa.Column("approver_user_id", sa.Integer(), nullable=False),
+            sa.Column("order_id", sa.Integer(), nullable=False),
+            sa.Column("company_id", sa.Integer(), nullable=False),
+            sa.Column("version", sa.String(64), nullable=False),
+            sa.Column("chat_id", sa.BigInteger(), nullable=False),
+            sa.Column("telegram_user_id", sa.BigInteger(), nullable=False),
+            sa.Column("binding_id", sa.String(64), nullable=False),
+            sa.Column("message_id", sa.Integer(), nullable=True),
+            sa.Column("status", sa.String(24), nullable=False),
+            sa.Column("feedback_text", sa.Text(), nullable=True),
+            sa.Column("created_at", sa.Float(), nullable=False),
+        )
 
 
 def downgrade():

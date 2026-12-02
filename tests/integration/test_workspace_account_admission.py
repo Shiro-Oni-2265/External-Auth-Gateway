@@ -1,11 +1,14 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from os import environ
+import subprocess
+import sys
 from uuid import uuid4
 
 import httpx
 import pytest
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
@@ -28,8 +31,26 @@ def accounts(request, tmp_path):
         pytest.skip("Requires a disposable PostgreSQL database")
     if url.startswith("postgresql://"):
         url = url.replace("postgresql://", "postgresql+psycopg://", 1)
-    engine = create_engine(url)
-    if request.param == "sqlite":
+    admin_engine = None
+    temp_db_name = None
+    if request.param == "postgresql":
+        base_url = make_url(url)
+        temp_db_name = f"admission_{uuid4().hex[:16]}"
+        admin_engine = create_engine(base_url)
+        with admin_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.execute(text(f'CREATE DATABASE "{temp_db_name}"'))
+        db_url = base_url.set(database=temp_db_name).render_as_string(hide_password=False)
+        bootstrap = subprocess.run(
+            [sys.executable, "-m", "app.db_bootstrap"],
+            env={**environ, "APP_ENV": "test", "DATABASE_URL": db_url},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert bootstrap.returncode == 0, f"db_bootstrap failed: {bootstrap.stderr}\n{bootstrap.stdout}"
+        engine = create_engine(db_url)
+    else:
+        engine = create_engine(url)
         Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine)
     suffix = uuid4().hex
@@ -54,12 +75,17 @@ def accounts(request, tmp_path):
     try:
         yield factory, user_id, account_a, account_b
     finally:
-        with factory.begin() as db:
-            db.query(WorkspaceJob).filter_by(user_id=user_id).delete()
-            db.query(GoogleAccountSelection).filter_by(user_id=user_id).delete()
-            db.query(GoogleConnection).filter_by(user_id=user_id).delete()
-            db.query(User).filter_by(id=user_id).delete()
+        if request.param != "postgresql":
+            with factory.begin() as db:
+                db.query(WorkspaceJob).filter_by(user_id=user_id).delete()
+                db.query(GoogleAccountSelection).filter_by(user_id=user_id).delete()
+                db.query(GoogleConnection).filter_by(user_id=user_id).delete()
+                db.query(User).filter_by(id=user_id).delete()
         engine.dispose()
+        if admin_engine is not None and temp_db_name:
+            with admin_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                conn.execute(text(f'DROP DATABASE IF EXISTS "{temp_db_name}" WITH (FORCE)'))
+            admin_engine.dispose()
 
 
 def test_confirm_requires_pending_target(accounts):

@@ -271,7 +271,10 @@ def test_drive_knowledge_rest_does_not_disable_later_mcp():
     service.use_mcp = True
     assert drive_documents(service, 1, ["policy"])["files"] == []
     assert service.read(1, "drive", {"method": "files.list"})["status"] == "OK"
-    assert hosts == ["www.googleapis.com", "www.googleapis.com", "drivemcp.googleapis.com"]
+    # Knowledge search may issue several REST queries (recent files, OR search, fallback);
+    # none of them may disable the later MCP call.
+    assert hosts[-1] == "drivemcp.googleapis.com"
+    assert len(hosts) >= 3 and set(hosts[:-1]) == {"www.googleapis.com"}
 
 
 def test_workspace_cursor_cannot_cross_protocol_after_mcp_failure(monkeypatch):

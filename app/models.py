@@ -310,6 +310,7 @@ class Outbox(Base):
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     dedup_key = Column(String(255), unique=True, index=True, nullable=False)
     message_type = Column(String(32), default="reminder", nullable=False)
+    binding_id = Column(String(128), nullable=True)
     payload = Column(Text, nullable=False)
     status = Column(
         String(32), default="pending", nullable=False

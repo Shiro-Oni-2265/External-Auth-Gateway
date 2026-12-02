@@ -1,10 +1,47 @@
 """Deterministic calculations over complete Odoo record sets."""
 from collections import defaultdict
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+from app.odoo.client import OdooAccessError, OdooError, OdooErrorCode, OdooNetworkError
 from app.reporting.schemas import ReportRequest
+
+EMPLOYEE_WEEKLY_SECTIONS = {
+    "employee_profile": ("hr.employee", [
+        "id", "name", "job_title", "department_id", "work_email",
+        "work_phone", "parent_id", "user_id", "company_id",
+    ]),
+    "tasks": ("project.task", [
+        "id", "name", "project_id", "stage_id", "state", "is_closed",
+        "date_deadline", "create_date", "write_date", "user_ids", "user_id", "company_id",
+    ]),
+    "activities": ("mail.activity", [
+        "id", "res_model", "res_name", "activity_type_id", "summary",
+        "date_deadline", "state", "create_date", "user_id",
+    ]),
+    "sales": ("sale.order", [
+        "id", "name", "partner_id", "date_order", "state",
+        "user_id", "company_id", "currency_id", "amount_total",
+    ]),
+    "crm": ("crm.lead", [
+        "id", "name", "partner_id", "stage_id", "user_id", "company_id",
+        "expected_revenue", "probability", "create_date",
+        "company_currency", "company_currency_id", "currency_id",
+    ]),
+}
+
+
+def _is_optional_permission_error(exc: Exception) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    if isinstance(exc, OdooAccessError) and exc.error_code == OdooErrorCode.ACCESS_DENIED:
+        return True
+    if isinstance(exc, OdooError) and not isinstance(exc, OdooNetworkError):
+        msg = str(exc).lower()
+        if "doesn't exist" in msg and "object " in msg:
+            return True
+    return False
 
 MODELS = {
     "revenue": ("account.move", ["id", "name", "partner_id", "invoice_date", "move_type", "state", "company_id", "currency_id", "amount_untaxed", "amount_tax", "amount_total"]),
@@ -50,7 +87,7 @@ def capability(ctx, report_types=None):
     if "commercial_summary" in requested:
         kinds |= {"revenue", "sales"}
     if "employee_weekly" in requested:
-        kinds |= {"tasks"}
+        kinds |= {"tasks", "sales", "crm"}
     result = {}
     for kind in sorted(kinds):
         if kind not in MODELS:
@@ -73,7 +110,9 @@ def capability(ctx, report_types=None):
     if report_types is None or "commercial_summary" in requested:
         result["commercial_summary"] = {"available": all(result[k]["available"] for k in ("revenue", "sales"))}
     if report_types is None or "employee_weekly" in requested:
-        result["employee_weekly"] = {"available": result.get("tasks", {}).get("available", True)}
+        result["employee_weekly"] = {
+            "available": any(result.get(k, {}).get("available", False) for k in ("tasks", "sales", "crm"))
+        }
     return result
 
 
@@ -117,188 +156,356 @@ def period_domain(req, field, field_type):
 def generate_employee_weekly(ctx, req: ReportRequest, checkpoint, started, companies, warnings):
     target_uid = None
     emp_profile = {}
+    emp_source_fields = []
+    name_query = (req.employee_name or "").strip()
+    requested_other = bool(req.employee_id or req.assignee_id or name_query)
+
     has_employee = False
     emp_fields = {}
     try:
-        emp_fields = ctx.read_fields("hr.employee")
-        has_employee = "name" in emp_fields
-    except Exception:
-        has_employee = False
+        if ctx.call("hr.employee", "check_access_rights", ["read", False]):
+            emp_fields = ctx.read_fields("hr.employee")
+            has_employee = "name" in emp_fields
+        else:
+            if req.employee_id or name_query:
+                raise ValueError("Không có quyền đọc hồ sơ nhân sự (hr.employee) để tìm nhân viên được yêu cầu.")
+            warnings.append("Không có quyền đọc hồ sơ nhân sự (hr.employee); sử dụng thông tin tài khoản hiện tại.")
+    except Exception as exc:
+        if not _is_optional_permission_error(exc):
+            raise
+        if req.employee_id or name_query:
+            raise ValueError("Không có quyền đọc hồ sơ nhân sự (hr.employee) để tìm nhân viên được yêu cầu.") from exc
+        warnings.append("Không có quyền đọc hồ sơ nhân sự (hr.employee); sử dụng thông tin tài khoản hiện tại.")
 
     if has_employee:
+        allowed_emp = EMPLOYEE_WEEKLY_SECTIONS["employee_profile"][1]
+        emp_source_fields = [f for f in allowed_emp if f in emp_fields]
         emp_domain = []
         if req.employee_id:
             emp_domain = [("id", "=", req.employee_id)]
+        elif name_query:
+            emp_domain = [("name", "ilike", name_query)]
         elif req.assignee_id:
             emp_domain = [("user_id", "=", req.assignee_id)]
-        elif req.employee_name:
-            emp_domain = [("name", "ilike", req.employee_name.strip())]
         else:
             emp_domain = [("user_id", "=", ctx.user.odoo_uid)]
 
-        req_fields = [f for f in ["id", "name", "job_title", "department_id", "work_email", "work_phone", "parent_id", "user_id"] if f in emp_fields]
-        emp_rows = ctx.call("hr.employee", "search_read", [emp_domain], {"fields": req_fields, "limit": 1})
-        if emp_rows:
-            emp = emp_rows[0]
-            target_uid = identity(emp.get("user_id")) or ctx.user.odoo_uid
+        limit = 20 if name_query else 2
+        emp_rows = ctx.call("hr.employee", "search_read", [emp_domain], {"fields": emp_source_fields, "limit": limit})
+        matched_emp = None
+        if req.employee_id:
+            if not emp_rows:
+                raise ValueError(f"Không tìm thấy nhân viên có ID {req.employee_id}. Vui lòng chọn lại nhân viên.")
+            matched_emp = emp_rows[0]
+        elif name_query:
+            if not emp_rows:
+                raise ValueError(f"Không tìm thấy nhân viên '{name_query}'. Vui lòng kiểm tra lại tên nhân viên.")
+            if len(emp_rows) > 1:
+                exact = [r for r in emp_rows if str(r.get("name") or "").strip().casefold() == name_query.casefold()]
+                if len(exact) == 1:
+                    matched_emp = exact[0]
+                else:
+                    names = ", ".join(f"{r.get('name')} (ID {r.get('id')})" for r in emp_rows[:10])
+                    raise ValueError(f"Tìm thấy nhiều nhân viên khớp '{name_query}': {names}. Vui lòng chọn rõ tên hoặc ID nhân viên.")
+            else:
+                matched_emp = emp_rows[0]
+        elif emp_rows:
+            matched_emp = emp_rows[0]
+
+        if matched_emp is not None:
+            linked_uid = identity(matched_emp.get("user_id"))
+            if not linked_uid:
+                raise ValueError(
+                    f"Nhân viên '{matched_emp.get('name') or matched_emp.get('id')}' chưa gắn tài khoản người dùng Odoo (user_id); "
+                    "không thể tổng hợp công việc, hoạt động hoặc doanh số."
+                )
+            target_uid = linked_uid
             emp_profile = {
-                "id": emp.get("id"),
-                "name": emp.get("name") or "Chưa rõ",
-                "job_title": label(emp.get("job_title")),
-                "department": label(emp.get("department_id")),
-                "manager": label(emp.get("parent_id")),
-                "email": emp.get("work_email") or "Chưa có email",
-                "phone": emp.get("work_phone") or "Chưa có SĐT",
+                "id": matched_emp.get("id"),
+                "name": matched_emp.get("name") or "Chưa rõ",
+                "job_title": label(matched_emp.get("job_title")),
+                "department": label(matched_emp.get("department_id")),
+                "manager": label(matched_emp.get("parent_id")),
+                "email": matched_emp.get("work_email") or "Chưa có email",
+                "phone": matched_emp.get("work_phone") or "Chưa có SĐT",
                 "user_id": target_uid,
             }
 
     if not target_uid:
-        target_uid = req.assignee_id or ctx.user.odoo_uid
-        emp_profile = {
-            "id": None,
-            "name": req.employee_name or ctx.user.name or ctx.user.login,
-            "job_title": "Nhân viên",
-            "department": "Chưa phân bổ",
-            "manager": "Chưa xác định",
-            "email": ctx.user.login,
-            "phone": "Chưa có SĐT",
-            "user_id": target_uid,
-        }
+        if req.assignee_id:
+            target_uid = req.assignee_id
+            emp_profile = {
+                "id": None,
+                "name": f"Người dùng Odoo #{req.assignee_id}",
+                "job_title": "Nhân viên",
+                "department": "Chưa phân bổ",
+                "manager": "Chưa xác định",
+                "email": "Chưa có email",
+                "phone": "Chưa có SĐT",
+                "user_id": target_uid,
+            }
+        elif not requested_other:
+            target_uid = ctx.user.odoo_uid
+            emp_profile = {
+                "id": None,
+                "name": ctx.user.name or ctx.user.login,
+                "job_title": "Nhân viên",
+                "department": "Chưa phân bổ",
+                "manager": "Chưa xác định",
+                "email": ctx.user.login,
+                "phone": "Chưa có SĐT",
+                "user_id": target_uid,
+            }
+        else:
+            raise ValueError("Không xác định được tài khoản Odoo cho nhân viên được yêu cầu.")
 
-    date_from_str = req.date_from.strftime("%Y-%m-%d 00:00:00") if req.date_from else None
-    date_to_str = req.date_to.strftime("%Y-%m-%d 23:59:59") if req.date_to else None
+    tz = ZoneInfo(req.timezone)
+    today_iso = datetime.now(tz).date().isoformat()
     sections = []
 
-    sections.append({
+    profile_section = {
         "type": "employee_profile",
         "title": "Thông tin nhân sự",
         "model": "hr.employee",
         "count": 1,
         "summary": [emp_profile],
         "rows": [emp_profile],
-    })
+    }
+    if emp_source_fields:
+        profile_section["source_fields"] = emp_source_fields
+    sections.append(profile_section)
 
+    # 1. project.task (optional section)
     try:
-        task_fields = ctx.read_fields("project.task")
-        assignee_f = "user_ids" if "user_ids" in task_fields else ("user_id" if "user_id" in task_fields else None)
-        if assignee_f:
-            t_domain = [(assignee_f, "in", [target_uid])]
-            if companies:
-                t_domain.append(("company_id", "in", companies))
-            req_t_fields = [f for f in ["id", "name", "project_id", "stage_id", "state", "is_closed", "date_deadline", "create_date", "write_date"] if f in task_fields]
-            task_rows = fetch_all(ctx, "project.task", req_t_fields, t_domain, checkpoint)
+        if not ctx.call("project.task", "check_access_rights", ["read", False]):
+            warnings.append("Không có quyền đọc công việc Project (project.task).")
+        else:
+            task_fields = ctx.read_fields("project.task")
+            assignee_f = "user_ids" if "user_ids" in task_fields else ("user_id" if "user_id" in task_fields else None)
+            if assignee_f:
+                t_domain = [(assignee_f, "in", [target_uid])]
+                if companies and "company_id" in task_fields:
+                    t_domain.append(("company_id", "in", companies))
+                allowed_task = EMPLOYEE_WEEKLY_SECTIONS["tasks"][1]
+                req_t_fields = [f for f in allowed_task if f in task_fields and f != ("user_id" if assignee_f == "user_ids" else "user_ids")]
+                task_rows = fetch_all(ctx, "project.task", req_t_fields, t_domain, checkpoint)
 
-            today_iso = date.today().isoformat()
-            done_tasks = []
-            overdue_tasks = []
-            inprogress_tasks = []
-            for t in task_rows:
-                is_done = bool(t.get("is_closed")) or t.get("state") in ("1_done", "done")
-                deadline = str(t.get("date_deadline") or "")[:10]
-                if is_done:
-                    done_tasks.append(t)
-                elif deadline and deadline < today_iso:
-                    overdue_tasks.append(t)
-                else:
-                    inprogress_tasks.append(t)
+                done_tasks = []
+                open_tasks = []
+                overdue_tasks = []
+                inprogress_tasks = []
+                for t in task_rows:
+                    is_done = bool(t.get("is_closed")) or t.get("state") in ("1_done", "done")
+                    deadline = str(t.get("date_deadline") or "")[:10]
+                    if is_done:
+                        t["report_scope_label"] = "Đã hoàn thành"
+                        done_tasks.append(t)
+                    else:
+                        t["report_scope_label"] = "Hiện trạng đang mở"
+                        open_tasks.append(t)
+                        if deadline and deadline < today_iso:
+                            overdue_tasks.append(t)
+                        else:
+                            inprogress_tasks.append(t)
 
-            task_summary_data = {
-                "total_tasks": len(task_rows),
-                "done_count": len(done_tasks),
-                "overdue_count": len(overdue_tasks),
-                "inprogress_count": len(inprogress_tasks),
-                "done_rate": f"{round(len(done_tasks) / len(task_rows) * 100, 1)}%" if task_rows else "0%",
-            }
-            sections.append({
-                "type": "tasks",
-                "title": "Công việc & Dự án",
-                "model": "project.task",
-                "count": len(task_rows),
-                "summary": [task_summary_data],
-                "rows": task_rows,
-            })
+                warnings.append("Danh sách công việc đang mở thể hiện hiện trạng tại thời điểm truy vấn, tách biệt với hoạt động trong kỳ báo cáo.")
+                task_summary_data = {
+                    "total_tasks": len(task_rows),
+                    "done_count": len(done_tasks),
+                    "open_tasks_snapshot_count": len(open_tasks),
+                    "open_tasks_snapshot_label": "Công việc đang mở (hiện trạng tại thời điểm truy vấn)",
+                    "overdue_count": len(overdue_tasks),
+                    "inprogress_count": len(inprogress_tasks),
+                    "done_rate": f"{round(len(done_tasks) / len(task_rows) * 100, 1)}%" if task_rows else "0%",
+                }
+                sections.append({
+                    "type": "tasks",
+                    "title": "Công việc & Dự án (bao gồm hiện trạng đang mở)",
+                    "model": "project.task",
+                    "source_fields": req_t_fields,
+                    "count": len(task_rows),
+                    "summary": [task_summary_data],
+                    "rows": task_rows,
+                })
     except Exception as exc:
-        warnings.append(f"Không thể đọc công việc Project: {exc}")
+        if not _is_optional_permission_error(exc):
+            raise
+        warnings.append(f"Không có quyền đọc công việc Project (project.task): {exc}")
 
+    # 2. mail.activity (optional section)
     try:
-        act_fields = ctx.read_fields("mail.activity")
-        if "user_id" in act_fields:
-            act_domain = [("user_id", "=", target_uid)]
-            req_act_f = [f for f in ["id", "res_model", "res_name", "activity_type_id", "summary", "date_deadline", "state", "create_date"] if f in act_fields]
-            act_rows = ctx.call("mail.activity", "search_read", [act_domain], {"fields": req_act_f, "limit": 100, "order": "date_deadline asc"})
-            act_summary = {"total_activities": len(act_rows), "types": {}}
-            for a in act_rows:
-                t_name = label(a.get("activity_type_id"))
-                act_summary["types"][t_name] = act_summary["types"].get(t_name, 0) + 1
-            sections.append({
-                "type": "activities",
-                "title": "Hoạt động & Lịch làm việc",
-                "model": "mail.activity",
-                "count": len(act_rows),
-                "summary": [act_summary],
-                "rows": act_rows,
-            })
-    except Exception:
-        pass
+        if not ctx.call("mail.activity", "check_access_rights", ["read", False]):
+            warnings.append("Không có quyền đọc hoạt động lịch Odoo (mail.activity).")
+        else:
+            act_fields = ctx.read_fields("mail.activity")
+            if "user_id" in act_fields:
+                act_domain = [("user_id", "=", target_uid)]
+                if req.date_from and req.date_to and "date_deadline" in act_fields:
+                    act_domain += period_domain(req, "date_deadline", act_fields["date_deadline"].get("type", "date"))
+                allowed_act = EMPLOYEE_WEEKLY_SECTIONS["activities"][1]
+                req_act_f = [f for f in allowed_act if f in act_fields]
+                act_rows = fetch_all(ctx, "mail.activity", req_act_f, act_domain, checkpoint)
+                act_summary = {"total_activities": len(act_rows), "types": {}}
+                for a in act_rows:
+                    t_name = label(a.get("activity_type_id"))
+                    act_summary["types"][t_name] = act_summary["types"].get(t_name, 0) + 1
+                sections.append({
+                    "type": "activities",
+                    "title": "Hoạt động & Lịch làm việc",
+                    "model": "mail.activity",
+                    "source_fields": req_act_f,
+                    "count": len(act_rows),
+                    "summary": [act_summary],
+                    "rows": act_rows,
+                })
+    except Exception as exc:
+        if not _is_optional_permission_error(exc):
+            raise
+        warnings.append(f"Không có quyền đọc hoạt động lịch Odoo (mail.activity): {exc}")
 
+    # 3. sale.order (optional section, grouped by company & currency, timezone-aware period)
     try:
-        sale_fields = ctx.read_fields("sale.order")
-        if "user_id" in sale_fields and "amount_total" in sale_fields:
-            s_domain = [("user_id", "=", target_uid)]
-            if date_from_str and date_to_str:
-                s_domain += [("date_order", ">=", date_from_str), ("date_order", "<=", date_to_str)]
-            if companies:
-                s_domain.append(("company_id", "in", companies))
-            req_s_f = [f for f in ["id", "name", "partner_id", "date_order", "state", "amount_total", "currency_id"] if f in sale_fields]
-            sale_rows = fetch_all(ctx, "sale.order", req_s_f, s_domain, checkpoint)
+        if not ctx.call("sale.order", "check_access_rights", ["read", False]):
+            warnings.append("Không có quyền đọc đơn bán & báo giá (sale.order).")
+        else:
+            sale_fields = ctx.read_fields("sale.order")
+            if "user_id" in sale_fields and "amount_total" in sale_fields:
+                s_domain = [("user_id", "=", target_uid)]
+                if req.date_from and req.date_to and "date_order" in sale_fields:
+                    s_domain += period_domain(req, "date_order", sale_fields["date_order"].get("type", "datetime"))
+                if companies and "company_id" in sale_fields:
+                    s_domain.append(("company_id", "in", companies))
+                allowed_sales = EMPLOYEE_WEEKLY_SECTIONS["sales"][1]
+                req_s_f = [f for f in allowed_sales if f in sale_fields]
+                sale_rows = fetch_all(ctx, "sale.order", req_s_f, s_domain, checkpoint)
 
-            quotes = [s for s in sale_rows if s.get("state") in ("draft", "sent")]
-            confirmed = [s for s in sale_rows if s.get("state") in ("sale", "done")]
-            total_rev = sum(decimal(s.get("amount_total")) for s in confirmed)
-            quote_val = sum(decimal(s.get("amount_total")) for s in quotes)
+                quotes = [s for s in sale_rows if s.get("state") in ("draft", "sent")]
+                confirmed = [s for s in sale_rows if s.get("state") in ("sale", "done")]
+                grouped_sales = defaultdict(lambda: {
+                    "total_orders": 0, "quotes_count": 0, "quotes_value": Decimal(0),
+                    "confirmed_count": 0, "confirmed_value": Decimal(0),
+                })
+                for s in sale_rows:
+                    comp_id = identity(s.get("company_id"))
+                    comp_name = label(s.get("company_id"))
+                    curr_id = identity(s.get("currency_id"))
+                    curr_name = label(s.get("currency_id"))
+                    bucket = grouped_sales[(comp_id, comp_name, curr_id, curr_name)]
+                    bucket["total_orders"] += 1
+                    amt = decimal(s.get("amount_total"))
+                    if s.get("state") in ("draft", "sent"):
+                        bucket["quotes_count"] += 1
+                        bucket["quotes_value"] += amt
+                    elif s.get("state") in ("sale", "done"):
+                        bucket["confirmed_count"] += 1
+                        bucket["confirmed_value"] += amt
 
-            sale_summary = {
-                "total_orders": len(sale_rows),
-                "quotes_count": len(quotes),
-                "quotes_value": str(quote_val),
-                "confirmed_count": len(confirmed),
-                "confirmed_value": str(total_rev),
-            }
-            sections.append({
-                "type": "sales",
-                "title": "Đơn hàng & Báo giá",
-                "model": "sale.order",
-                "count": len(sale_rows),
-                "summary": [sale_summary],
-                "rows": sale_rows,
-            })
-    except Exception:
-        pass
+                sale_group_rows = [
+                    {
+                        "company_id": comp_id,
+                        "company": comp_name,
+                        "currency_id": curr_id,
+                        "currency": curr_name,
+                        "total_orders": vals["total_orders"],
+                        "quotes_count": vals["quotes_count"],
+                        "quotes_value": str(vals["quotes_value"]),
+                        "confirmed_count": vals["confirmed_count"],
+                        "confirmed_value": str(vals["confirmed_value"]),
+                        "is_company_currency_total": True,
+                    }
+                    for (comp_id, comp_name, curr_id, curr_name), vals in sorted(
+                        grouped_sales.items(), key=lambda item: (item[0][1], item[0][3])
+                    )
+                ]
+                sale_overview = {
+                    "total_orders": len(sale_rows),
+                    "quotes_count": len(quotes),
+                    "confirmed_count": len(confirmed),
+                    "currency_groups": len(sale_group_rows),
+                }
+                if len(sale_group_rows) == 1:
+                    sale_overview["quotes_value"] = sale_group_rows[0]["quotes_value"]
+                    sale_overview["confirmed_value"] = sale_group_rows[0]["confirmed_value"]
+                    sale_overview["currency"] = sale_group_rows[0]["currency"]
+                    sale_overview["company"] = sale_group_rows[0]["company"]
+                sections.append({
+                    "type": "sales",
+                    "title": "Đơn hàng & Báo giá",
+                    "model": "sale.order",
+                    "source_fields": req_s_f,
+                    "count": len(sale_rows),
+                    "summary": [sale_overview, *sale_group_rows],
+                    "rows": sale_rows,
+                })
+    except Exception as exc:
+        if not _is_optional_permission_error(exc):
+            raise
+        warnings.append(f"Không có quyền đọc đơn bán & báo giá (sale.order): {exc}")
 
+    # 4. crm.lead (optional section, grouped by company & currency, timezone-aware period)
     try:
-        crm_fields = ctx.read_fields("crm.lead")
-        if "user_id" in crm_fields:
-            c_domain = [("user_id", "=", target_uid)]
-            if date_from_str and date_to_str:
-                c_domain += [("create_date", ">=", date_from_str), ("create_date", "<=", date_to_str)]
-            if companies:
-                c_domain.append(("company_id", "in", companies))
-            req_c_f = [f for f in ["id", "name", "partner_id", "stage_id", "expected_revenue", "probability"] if f in crm_fields]
-            crm_rows = fetch_all(ctx, "crm.lead", req_c_f, c_domain, checkpoint)
-            crm_summary = {
-                "total_leads": len(crm_rows),
-                "expected_revenue": str(sum(decimal(c.get("expected_revenue")) for c in crm_rows)),
-            }
-            sections.append({
-                "type": "crm",
-                "title": "Cơ hội khách hàng CRM",
-                "model": "crm.lead",
-                "count": len(crm_rows),
-                "summary": [crm_summary],
-                "rows": crm_rows,
-            })
-    except Exception:
-        pass
+        if not ctx.call("crm.lead", "check_access_rights", ["read", False]):
+            warnings.append("Không có quyền đọc cơ hội CRM (crm.lead).")
+        else:
+            crm_fields = ctx.read_fields("crm.lead")
+            if "user_id" in crm_fields:
+                c_domain = [("user_id", "=", target_uid)]
+                if req.date_from and req.date_to and "create_date" in crm_fields:
+                    c_domain += period_domain(req, "create_date", crm_fields["create_date"].get("type", "datetime"))
+                if companies and "company_id" in crm_fields:
+                    c_domain += ["|", ("company_id", "=", False), ("company_id", "in", companies)]
+                curr_field = crm_currency_field(crm_fields)
+                allowed_crm = [f for f in EMPLOYEE_WEEKLY_SECTIONS["crm"][1]
+                               if f not in {"company_currency", "company_currency_id", "currency_id"} or f == curr_field]
+                req_c_f = [f for f in allowed_crm if f in crm_fields]
+                crm_rows = fetch_all(ctx, "crm.lead", req_c_f, c_domain, checkpoint)
+
+                grouped_crm = defaultdict(lambda: {"count": 0, "expected_revenue": Decimal(0)})
+                for c in crm_rows:
+                    comp_id = identity(c.get("company_id"))
+                    comp_name = label(c.get("company_id"))
+                    curr_val = c.get(curr_field) if curr_field else None
+                    curr_id = identity(curr_val)
+                    curr_name = label(curr_val) if curr_val else "Chưa xác định"
+                    bucket = grouped_crm[(comp_id, comp_name, curr_id, curr_name)]
+                    bucket["count"] += 1
+                    bucket["expected_revenue"] += decimal(c.get("expected_revenue"))
+
+                crm_group_rows = [
+                    {
+                        "company_id": comp_id,
+                        "company": comp_name,
+                        "currency_id": curr_id,
+                        "currency": curr_name,
+                        "count": vals["count"],
+                        "expected_revenue": str(vals["expected_revenue"]),
+                        "is_company_currency_total": True,
+                    }
+                    for (comp_id, comp_name, curr_id, curr_name), vals in sorted(
+                        grouped_crm.items(), key=lambda item: (item[0][1], item[0][3])
+                    )
+                ]
+                crm_overview = {
+                    "total_leads": len(crm_rows),
+                    "currency_groups": len(crm_group_rows),
+                }
+                if len(crm_group_rows) == 1:
+                    crm_overview["expected_revenue"] = crm_group_rows[0]["expected_revenue"]
+                    crm_overview["currency"] = crm_group_rows[0]["currency"]
+                    crm_overview["company"] = crm_group_rows[0]["company"]
+                sections.append({
+                    "type": "crm",
+                    "title": "Cơ hội khách hàng CRM",
+                    "model": "crm.lead",
+                    "source_fields": req_c_f,
+                    "count": len(crm_rows),
+                    "summary": [crm_overview, *crm_group_rows],
+                    "rows": crm_rows,
+                })
+    except Exception as exc:
+        if not _is_optional_permission_error(exc):
+            raise
+        warnings.append(f"Không có quyền đọc cơ hội CRM (crm.lead): {exc}")
 
     return {
         "report_type": "employee_weekly",

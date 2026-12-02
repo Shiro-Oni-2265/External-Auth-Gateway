@@ -15,8 +15,8 @@ from sqlalchemy.exc import IntegrityError
 
 from app.business.models import BusinessPreparation, PurchaseApprovalToken
 from app.business.service import BusinessError, BusinessService
-from app.models import TelegramConnection, User
-from app.odoo.client import OdooAccessError, OdooError
+from app.models import ActionOperation, TelegramConnection, User
+from app.odoo.client import OdooAccessError, OdooError, OdooNetworkError
 from app.reporting.schemas import TelegramScope
 from app.telegram.client import TelegramClient
 
@@ -142,21 +142,23 @@ class PurchaseStudioApproval:
         )
         if len(rows) != 1:
             raise OdooAccessError("Không có quyền xem đơn mua trong công ty đã chọn.")
-        try:
-            raw = self.client.studio_approval_spec(
-                self.uid, self.secret, record_id, self.METHOD, self.company_id, model="purchase.order"
-            )
-        except OdooError:
-            return {"status": "no_rules", "record": rows[0], "rules": [], "entries": [], "requests": []}
+        raw = self.client.studio_approval_spec(
+            self.uid, self.secret, record_id, self.METHOD, self.company_id, model="purchase.order"
+        )
+        if not isinstance(raw, dict) or not isinstance(raw.get("purchase.order"), list) or not isinstance(raw.get("all_rules"), dict):
+            raise OdooError("Phản hồi kiểm tra quy tắc phê duyệt Studio không hợp lệ.")
         matches = [val for key, val in raw.get("purchase.order", []) if key == [record_id, self.METHOD, False]]
         if not matches:
             return {"status": "no_rules", "record": rows[0], "rules": [], "entries": [], "requests": []}
         data = matches[0]
+        if not isinstance(data, dict):
+            raise OdooError("Dữ liệu quy tắc phê duyệt Studio không hợp lệ.")
         rules = []
         for rule_id in data.get("rules", []):
             rule = raw.get("all_rules", {}).get(str(rule_id)) or raw.get("all_rules", {}).get(rule_id)
             if rule and rule.get("method") == self.METHOD and not rule.get("action_id"):
                 rules.append(rule)
+        rules.sort(key=lambda r: (r.get("sequence", 0) or 0, r.get("id", 0)))
         if not rules:
             return {"status": "no_rules", "record": rows[0], "rules": [], "entries": [], "requests": []}
         entries = data.get("entries", [])
@@ -261,14 +263,19 @@ class PurchaseStudioApproval:
         state = self.inspect(record_id)
         if not state["rules"]:
             raise OdooAccessError("Đơn mua không có quy tắc duyệt Studio.")
-        decided_ids = {e["rule_id"][0] for e in state["entries"] if e.get("rule_id")}
-        eligible = [r for r in state["rules"] if r.get("can_validate") is True and r["id"] not in decided_ids]
-        if not eligible:
-            raise OdooAccessError("Tài khoản hiện tại không có bước phê duyệt nào đang chờ trên đơn mua này.")
         if not state["requests"]:
             raise OdooAccessError("Đơn mua chưa được gửi yêu cầu phê duyệt.")
-        for rule in eligible:
-            self._call("studio.approval.rule", "set_approval", [[rule["id"]]], res_id=record_id, approved=approved)
+        if state["status"] in ("approved", "rejected"):
+            raise OdooAccessError("Đơn mua đã có kết quả phê duyệt cuối cùng.")
+        ordered_rules = sorted(state["rules"], key=lambda r: (r.get("sequence", 0) or 0, r.get("id", 0)))
+        decided_ids = {e["rule_id"][0] for e in state["entries"] if e.get("rule_id")}
+        pending_rules = [r for r in ordered_rules if r["id"] not in decided_ids]
+        if not pending_rules:
+            raise OdooAccessError("Đơn mua không còn bước phê duyệt nào đang chờ.")
+        active_rule = pending_rules[0]
+        if active_rule.get("can_validate") is not True:
+            raise OdooAccessError("Đơn mua đang chờ cấp duyệt trước đó hoặc tài khoản của bạn không có quyền ở bước duyệt hiện tại.")
+        self._call("studio.approval.rule", "set_approval", [[active_rule["id"]]], res_id=record_id, approved=approved)
         return self.inspect(record_id)
 
 
@@ -345,19 +352,175 @@ def _find_purchase_manager_uids(ctx) -> set[int]:
         return set()
 
 
-def _save_review(db, ctx, *, token, user_id, scope, order_id, company_id):
+def _m2o_id(value: Any) -> Any:
+    if isinstance(value, list | tuple) and value:
+        return value[0]
+    return value or None
+
+
+def _norm_num(value: Any) -> str:
+    if value is None or value is False:
+        return "0"
+    return f"{float(value):.6f}"
+
+
+def _compute_commercial_snapshot(ctx, order_id: int, company_id: int) -> tuple[str, dict[str, Any]]:
+    """Compute a commercial-only snapshot & SHA-256 fingerprint (excludes chatter/approval activities/write_date)."""
     service = BusinessService(ctx)
     service.company_id = ctx.selected_companies([company_id])[0]
-    record = service.record("purchase.order", order_id,
-                            ["partner_id", "currency_id", "amount_total", "order_line"])
-    service.track_children("purchase.order", record)
+    order_fields_meta = ctx.read_fields("purchase.order")
+    header_fields = [f for f in ("partner_id", "currency_id", "company_id", "date_planned", "order_line") if f in order_fields_meta]
+    record = service.record("purchase.order", order_id, header_fields, track=False)
+
+    line_ids = record.get("order_line") or []
+    line_items = []
+    if line_ids:
+        line_meta = ctx.read_fields("purchase.order.line")
+        uom_field = "product_uom_id" if "product_uom_id" in line_meta else ("product_uom" if "product_uom" in line_meta else None)
+        tax_field = "tax_ids" if "tax_ids" in line_meta else ("taxes_id" if "taxes_id" in line_meta else None)
+        req_line_fields = [f for f in ("id", "sequence", "product_id", "product_qty", uom_field, "price_unit", tax_field, "discount", "date_planned") if f and f in line_meta]
+        raw_lines = ctx.call(
+            "purchase.order.line",
+            "search_read",
+            [[("id", "in", line_ids)]],
+            {"fields": req_line_fields},
+        )
+        for ln in sorted(raw_lines, key=lambda r: (r.get("sequence") or 0, r.get("id") or 0)):
+            taxes = sorted(int(t) for t in (ln.get(tax_field) or []) if isinstance(t, int)) if tax_field else []
+            line_items.append({
+                "id": ln.get("id"),
+                "product_id": _m2o_id(ln.get("product_id")),
+                "product_qty": _norm_num(ln.get("product_qty")),
+                "uom_id": _m2o_id(ln.get(uom_field)) if uom_field else None,
+                "price_unit": _norm_num(ln.get("price_unit")),
+                "taxes": taxes,
+                "discount": _norm_num(ln.get("discount")),
+                "date_planned": str(ln.get("date_planned") or ""),
+            })
+    snapshot_payload = {
+        "order_id": order_id,
+        "company_id": _m2o_id(record.get("company_id")) or company_id,
+        "partner_id": _m2o_id(record.get("partner_id")),
+        "currency_id": _m2o_id(record.get("currency_id")),
+        "date_planned": str(record.get("date_planned") or ""),
+        "lines": line_items,
+    }
+    canonical = json.dumps(snapshot_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    fingerprint = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return fingerprint, snapshot_payload
+
+
+def _save_review(db, ctx, *, token, user_id, scope, order_id, company_id):
+    fingerprint, snapshot_payload = _compute_commercial_snapshot(ctx, order_id, company_id)
     now = time.time()
     db.add(BusinessPreparation(
         id="pr_" + token, user_id=user_id, tenant=ctx.user.tenant, database=ctx.user.database,
         binding_id=scope.telegram_binding_id, chat_id=str(scope.chat_id), action="purchase.review",
-        data_json=json.dumps(list(service.snapshot.values()), ensure_ascii=False),
+        data_json=json.dumps({
+            "commercial_fingerprint": fingerprint,
+            "commercial_snapshot": snapshot_payload,
+        }, ensure_ascii=False, sort_keys=True),
         created_at=now, expires_at=now + TOKEN_TTL_SECONDS,
     ))
+
+
+def _verify_commercial_snapshot(sf, ctx, row: PurchaseApprovalToken, scope: TelegramScope) -> tuple[dict[str, Any] | None, str | None]:
+    """Verify commercial snapshot exists, matches principal, and has not changed since PDF preview."""
+    from app.business.routes import principal
+
+    with sf() as db:
+        review = db.get(BusinessPreparation, "pr_" + row.token)
+        if not review or review.expires_at <= time.time():
+            return {"status": "stale", "message": "Bản xem trước đã hết hiệu lực. Vui lòng tạo lại bản xem trước mới."}, None
+        principal(review, ctx, scope)
+        saved_raw = json.loads(review.data_json)
+    if not isinstance(saved_raw, dict) or not saved_raw.get("commercial_fingerprint"):
+        return {
+            "status": "stale",
+            "message": "Token xem trước cũ thiếu dấu phiên bản thương mại. Vui lòng tạo lại bản xem trước PDF mới.",
+        }, None
+    saved_fp = str(saved_raw["commercial_fingerprint"])
+    live_fp, _ = _compute_commercial_snapshot(ctx, row.order_id, row.company_id)
+    if live_fp != saved_fp:
+        return {
+            "status": "stale",
+            "message": "Nội dung thương mại đơn mua đã thay đổi sau khi tạo bản xem trước PDF. Nút cũ đã hết hiệu lực; vui lòng tạo bản xem trước mới.",
+        }, None
+    return None, saved_fp
+
+
+def _token_operation_id(token: str) -> str:
+    return f"purchase_token:{token}"
+
+
+def _check_existing_token_operation(sf, user_id: int, token: str, expected_action: str) -> dict[str, Any] | None:
+    op_id = _token_operation_id(token)
+    with sf() as db:
+        existing = db.query(ActionOperation).filter_by(user_id=user_id, operation_id=op_id).first()
+        if not existing:
+            return None
+        if existing.action != expected_action:
+            return {
+                "status": "conflict",
+                "operation_id": op_id,
+                "message": "Token phê duyệt này đã được sử dụng cho một quyết định khác; không thể thực hiện quyết định đối nghịch.",
+            }
+        if existing.status == "completed":
+            saved = json.loads(existing.result_json) if existing.result_json else {"status": "completed", "message": "Quyết định đã được xử lý trước đó."}
+            saved["operation_id"] = op_id
+            return saved
+        if existing.status in ("in_progress", "unknown_result"):
+            return {
+                "status": existing.status,
+                "operation_id": op_id,
+                "message": existing.error_message or "Thao tác đang được xử lý hoặc chưa xác định kết quả trên Odoo. Giữ mã thao tác để đối soát, không tự gửi lại.",
+            }
+        return None
+
+
+def _claim_token_operation(sf, user_id: int, token: str, action: str, payload_hash: str, binding_id: str) -> tuple[str | None, dict[str, Any] | None]:
+    op_id = _token_operation_id(token)
+    existing = _check_existing_token_operation(sf, user_id, token, action)
+    if existing is not None:
+        return None, existing
+    with sf() as db:
+        db.add(ActionOperation(
+            operation_id=op_id,
+            user_id=user_id,
+            action=action,
+            payload_hash=payload_hash,
+            telegram_binding_id=binding_id,
+            status="in_progress",
+        ))
+        try:
+            db.commit()
+            return op_id, None
+        except IntegrityError:
+            db.rollback()
+    return None, _check_existing_token_operation(sf, user_id, token, action) or {
+        "status": "in_progress",
+        "operation_id": op_id,
+        "message": "Thao tác đang được xử lý ở yêu cầu khác.",
+    }
+
+
+def _finish_token_operation(sf, user_id: int, op_id: str, *, status: str, result: dict[str, Any] | None = None, error_message: str | None = None) -> None:
+    with sf() as db:
+        op = db.query(ActionOperation).filter_by(user_id=user_id, operation_id=op_id).first()
+        if not op:
+            return
+        op.status = status
+        if result is not None:
+            op.result_json = json.dumps(result, ensure_ascii=False, default=str)
+        if error_message is not None:
+            op.error_message = error_message
+        db.commit()
+
+
+def _release_pre_dispatch_operation(sf, user_id: int, op_id: str) -> None:
+    with sf() as db:
+        db.query(ActionOperation).filter_by(user_id=user_id, operation_id=op_id, status="in_progress").delete()
+        db.commit()
 
 
 def _execute_review(request, ctx, row, scope, action):
@@ -377,11 +540,20 @@ def _execute_review(request, ctx, row, scope, action):
             if not review or review.expires_at <= time.time():
                 return {"status": "stale", "message": "Bản xem trước đã hết hiệu lực. Hãy lấy lại thông tin đơn mua."}
             principal(review, ctx, scope)
-            snapshot = json.loads(review.data_json)
-            service.verify_snapshot(snapshot)
+            saved_raw = json.loads(review.data_json)
+            if isinstance(saved_raw, dict) and saved_raw.get("commercial_fingerprint"):
+                live_fp, _ = _compute_commercial_snapshot(ctx, row.order_id, row.company_id)
+                if live_fp != str(saved_raw["commercial_fingerprint"]):
+                    return {
+                        "status": "stale",
+                        "message": "Nội dung thương mại đơn mua đã thay đổi sau khi tạo bản xem trước PDF. Nút cũ đã hết hiệu lực; vui lòng tạo bản xem trước mới.",
+                    }
+            else:
+                service.verify_snapshot(saved_raw)
             payload = {"company_id": row.company_id, "target_id": row.order_id}
             result = service.prepare(action, payload)
-            service.verify_snapshot(snapshot)
+            if not (isinstance(saved_raw, dict) and saved_raw.get("commercial_fingerprint")):
+                service.verify_snapshot(saved_raw)
             if result["status"] != "ready":
                 return result
             result.pop("_values", None)
@@ -395,12 +567,16 @@ def _execute_review(request, ctx, row, scope, action):
                 db.commit()
             except IntegrityError:
                 db.rollback()  # A simultaneous click prepared the same deterministic operation.
+    op_id = "purchase_" + row.token
     response = execute_business_action(row.user_id, UserActionRequest(
-        operation_id="purchase_" + row.token, action=action,
+        operation_id=op_id, action=action,
         telegram_user_id=scope.telegram_user_id, chat_id=scope.chat_id,
         telegram_binding_id=scope.telegram_binding_id, arguments={"prepared_id": prepared_id},
     ), request)
-    return response.get("result") or response
+    out = response.get("result") or response
+    if isinstance(out, dict):
+        out.setdefault("operation_id", op_id)
+    return out
 
 
 def _format_po_summary(record: dict[str, Any], prefix: str | None = None) -> str:
@@ -613,8 +789,17 @@ def submit_purchase_approval(
     token: str,
 ) -> dict[str, Any]:
     """Requester clicks [Xác nhận gửi duyệt]: submits Studio approval (if configured) or runs button_confirm."""
+    from app.business.routes import gate
+
     settings = request.app.state.settings
     sf = request.app.state.session_factory
+    gate(settings, "business.purchases.confirm")
+
+    if isinstance(token, str) and TOKEN_RE.fullmatch(token):
+        existing = _check_existing_token_operation(sf, user_id, token, "business.purchases.submit")
+        if existing is not None:
+            return existing
+
     row = _load_valid_token(
         sf, token=token, role="requester", user_id=user_id,
         tenant=ctx.user.tenant, database=ctx.user.database, scope=scope,
@@ -624,6 +809,9 @@ def submit_purchase_approval(
 
     svc = BusinessService(ctx)
     svc.company_id = ctx.selected_companies([row.company_id])[0]
+    stale, fp = _verify_commercial_snapshot(sf, ctx, row, scope)
+    if stale:
+        return stale
     try:
         po = svc.record("purchase.order", row.order_id, ["name", "state", "partner_id", "amount_total", "currency_id", "company_id"], track=False)
     except (BusinessError, OdooError) as exc:
@@ -640,9 +828,19 @@ def submit_purchase_approval(
         return {"status": "error", "message": f"Không thể kiểm tra quy tắc duyệt đơn mua {po.get('name')}: {exc}"}
 
     if studio_state["rules"] and studio_state["status"] != "approved":
+        op_id, prior = _claim_token_operation(
+            sf, user_id, row.token, "business.purchases.submit", fp or "", scope.telegram_binding_id
+        )
+        if prior is not None:
+            return prior
         try:
             requested_state = studio_adapter.request(row.order_id)
+        except (OdooNetworkError, TimeoutError, ConnectionError):
+            msg = f"Kết quả gửi duyệt đơn mua {po.get('name')} chưa xác định do lỗi mạng/timeout. Giữ mã thao tác {op_id} để đối soát, không tự gửi lại."
+            _finish_token_operation(sf, user_id, op_id, status="unknown_result", error_message=msg)
+            return {"status": "unknown_result", "operation_id": op_id, "message": msg}
         except (BusinessError, OdooError) as exc:
+            _release_pre_dispatch_operation(sf, user_id, op_id)
             return {"status": "error", "message": f"Không thể gửi yêu cầu phê duyệt đơn mua {po.get('name')}: {exc}"}
 
         po_name = str(po.get("name") or row.order_name)
@@ -671,11 +869,14 @@ def submit_purchase_approval(
             if delivered_count
             else " Đã tạo yêu cầu duyệt trên Odoo (cấp trên chưa liên kết Telegram sẽ duyệt trực tiếp trên Odoo)."
         )
-        return {
+        final_result = {
             "status": "awaiting_approval",
+            "operation_id": op_id,
             "message": f"Đã gửi yêu cầu phê duyệt đơn mua {po_name}{names_str}.{suffix}",
             "record": po_with_url,
         }
+        _finish_token_operation(sf, user_id, op_id, status="completed", result=final_result)
+        return final_result
 
     try:
         result = _execute_review(request, ctx, row, scope, "business.purchases.confirm")
@@ -707,17 +908,19 @@ def submit_purchase_approval(
             if delivered_count
             else " Đơn đã chuyển sang Chờ phê duyệt trên Odoo (cấp trên chưa liên kết Telegram sẽ duyệt trực tiếp trên Odoo)."
         )
-        return {"status": "awaiting_approval", "message": f"Đã gửi yêu cầu phê duyệt đơn mua {po_name}.{suffix}", "record": refreshed}
+        return {"status": "awaiting_approval", "operation_id": result.get("operation_id"), "message": f"Đã gửi yêu cầu phê duyệt đơn mua {po_name}.{suffix}", "record": refreshed}
 
     if new_state == "purchase":
         return {
             "status": "completed",
+            "operation_id": result.get("operation_id"),
             "message": f"Đơn mua {po_name} đã được Odoo xác nhận trực tiếp thành Đơn mua.\n{refreshed.get('url', '')}".strip(),
             "record": refreshed,
         }
 
     return {
         "status": "completed",
+        "operation_id": result.get("operation_id"),
         "message": f"Đơn mua {po_name} đã chuyển sang trạng thái “{new_state}”.",
         "record": refreshed,
     }
@@ -733,10 +936,20 @@ def decide_purchase_approval(
     decision: str,
 ) -> dict[str, Any]:
     """Approver clicks [Xác nhận duyệt] or [Từ chối]: runs Studio set_approval or native button_approve/button_cancel."""
+    from app.business.routes import gate
+
     settings = request.app.state.settings
     sf = request.app.state.session_factory
     if decision not in ("approve", "reject"):
         return {"status": "error", "message": "Quyết định phê duyệt không hợp lệ."}
+    action = "business.purchases.approve" if decision == "approve" else "business.purchases.reject"
+    gate(settings, action)
+
+    if isinstance(token, str) and TOKEN_RE.fullmatch(token):
+        existing = _check_existing_token_operation(sf, user_id, token, action)
+        if existing is not None:
+            return existing
+
     row = _load_valid_token(
         sf, token=token, role="approver", user_id=user_id,
         tenant=ctx.user.tenant, database=ctx.user.database, scope=scope,
@@ -746,6 +959,9 @@ def decide_purchase_approval(
 
     svc = BusinessService(ctx)
     svc.company_id = ctx.selected_companies([row.company_id])[0]
+    stale, fp = _verify_commercial_snapshot(sf, ctx, row, scope)
+    if stale:
+        return stale
     studio_adapter = PurchaseStudioApproval(ctx, row.company_id)
     try:
         studio_state = studio_adapter.inspect(row.order_id)
@@ -753,9 +969,19 @@ def decide_purchase_approval(
         return {"status": "error", "message": str(exc)}
 
     if studio_state["rules"]:
+        op_id, prior = _claim_token_operation(
+            sf, user_id, row.token, action, fp or "", scope.telegram_binding_id
+        )
+        if prior is not None:
+            return prior
         try:
             updated_state = studio_adapter.decide(row.order_id, approved=(decision == "approve"))
+        except (OdooNetworkError, TimeoutError, ConnectionError):
+            msg = f"Kết quả phê duyệt đơn mua {row.order_name} chưa xác định do lỗi mạng/timeout. Giữ mã thao tác {op_id} để đối soát, không tự gửi lại."
+            _finish_token_operation(sf, user_id, op_id, status="unknown_result", error_message=msg)
+            return {"status": "unknown_result", "operation_id": op_id, "message": msg}
         except (BusinessError, OdooError) as exc:
+            _release_pre_dispatch_operation(sf, user_id, op_id)
             return {"status": "error", "message": str(exc)}
 
         po_name = str(updated_state["record"].get("name") or row.order_name)
@@ -788,10 +1014,13 @@ def decide_purchase_approval(
                 logger.warning("Could not notify PO requester: %s", type(exc).__name__)
 
         if decision == "reject":
-            return {"status": "completed", "message": f"Đã từ chối phê duyệt đơn mua {po_name}.", "record": refreshed}
-        if updated_state["status"] == "approved":
-            return {"status": "completed", "message": f"Đã phê duyệt đơn mua {po_name} (đủ các bước duyệt).", "record": refreshed}
-        return {"status": "completed", "message": f"Đã ghi nhận phê duyệt của bạn cho đơn mua {po_name}. Đang chờ cấp duyệt còn lại.", "record": refreshed}
+            final_result = {"status": "completed", "operation_id": op_id, "message": f"Đã từ chối phê duyệt đơn mua {po_name}.", "record": refreshed}
+        elif updated_state["status"] == "approved":
+            final_result = {"status": "completed", "operation_id": op_id, "message": f"Đã phê duyệt đơn mua {po_name} (đủ các bước duyệt).", "record": refreshed}
+        else:
+            final_result = {"status": "completed", "operation_id": op_id, "message": f"Đã ghi nhận phê duyệt của bạn cho đơn mua {po_name}. Đang chờ cấp duyệt còn lại.", "record": refreshed}
+        _finish_token_operation(sf, user_id, op_id, status="completed", result=final_result)
+        return final_result
 
     try:
         if not svc.group("purchase.group_purchase_manager"):
@@ -799,7 +1028,6 @@ def decide_purchase_approval(
         po = svc.record("purchase.order", row.order_id, ["name", "state"], track=False)
         if po.get("state") != "to approve":
             return {"status": "stale", "message": f"Đơn mua {po.get('name')} không còn ở trạng thái Chờ phê duyệt."}
-        action = "business.purchases.approve" if decision == "approve" else "business.purchases.reject"
         result = _execute_review(request, ctx, row, scope, action)
         if result.get("status") != "completed":
             return result
@@ -822,7 +1050,7 @@ def decide_purchase_approval(
                     private_chat_id=row.requester_chat_id, binding_id=row.requester_binding_id,
                 ).first()
             if not connection:
-                return {"status": "completed", "message": "Odoo đã xử lý quyết định duyệt; liên kết người tạo đã thay đổi.", "record": refreshed}
+                return {"status": "completed", "operation_id": result.get("operation_id"), "message": "Odoo đã xử lý quyết định duyệt; liên kết người tạo đã thay đổi.", "record": refreshed}
             client = TelegramClient(settings.TELEGRAM_BOT_TOKEN)
             verb = "✅ đã phê duyệt" if decision == "approve" else "❌ đã từ chối"
             client.send_message(
@@ -833,8 +1061,8 @@ def decide_purchase_approval(
             logger.warning("Could not notify PO requester: %s", type(exc).__name__)
 
     if decision == "approve":
-        return {"status": "completed", "message": f"Đã phê duyệt đơn mua {po_name}.", "record": refreshed}
-    return {"status": "completed", "message": f"Đã từ chối đơn mua {po_name}.", "record": refreshed}
+        return {"status": "completed", "operation_id": result.get("operation_id"), "message": f"Đã phê duyệt đơn mua {po_name}.", "record": refreshed}
+    return {"status": "completed", "operation_id": result.get("operation_id"), "message": f"Đã từ chối đơn mua {po_name}.", "record": refreshed}
 
 
 def start_purchase_edit(
@@ -1046,7 +1274,10 @@ def _reserve_po_sync_notice(sf, row: PurchaseApprovalToken, sync_token: str) -> 
 
 def reconcile_purchase_approvals(settings, sf, *, telegram_client=None, context_factory=None) -> None:
     """Poll Odoo Studio decisions made outside Telegram for submitted POs and notify requester."""
+    from datetime import UTC, datetime
     from types import SimpleNamespace
+
+    from app.calendar.reminders import ReminderService, enqueue_approval_notice
     from app.reporting.context import authenticated_context
 
     if not settings.TELEGRAM_BOT_TOKEN:
@@ -1055,6 +1286,7 @@ def reconcile_purchase_approvals(settings, sf, *, telegram_client=None, context_
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(settings=settings, session_factory=sf)))
     context_factory = context_factory or authenticated_context
     cutoff = time.time() - TOKEN_TTL_SECONDS
+    enqueued_any = False
 
     with sf() as db:
         _ensure_table(sf)
@@ -1103,9 +1335,7 @@ def reconcile_purchase_approvals(settings, sf, *, telegram_client=None, context_
                 for entry in state.get("entries") or []:
                     if entry.get("approved") not in (True, False):
                         continue
-                    sync_tok = _po_sync_token(row, f"entry:{entry['id']}")
-                    if not _reserve_po_sync_notice(sf, row, sync_tok):
-                        continue
+                    event_key = _po_sync_token(row, f"entry:{entry['id']}")
                     who = entry.get("user_id")
                     approver_name = who[1] if isinstance(who, (list, tuple)) and len(who) > 1 else "Cấp trên"
                     if entry["approved"]:
@@ -1113,13 +1343,21 @@ def reconcile_purchase_approvals(settings, sf, *, telegram_client=None, context_
                         msg = f"✅ {approver_name} đã phê duyệt đơn mua {po_name} trên Odoo{tail}.\n{po_url}"
                     else:
                         msg = f"❌ {approver_name} đã từ chối phê duyệt đơn mua {po_name} trên Odoo.\n{po_url}"
-                    client.send_message(row.chat_id, msg)
+                    if enqueue_approval_notice(
+                        sf, user_id=row.user_id, event_key=event_key,
+                        payload=msg, binding_id=row.telegram_binding_id,
+                    ):
+                        enqueued_any = True
                 if po.get("state") == "purchase":
-                    sync_tok = _po_sync_token(row, "state:purchase")
-                    if _reserve_po_sync_notice(sf, row, sync_tok):
-                        client.send_message(
-                            row.chat_id,
-                            f"✅ Đơn mua {po_name} đã được xác nhận thành Đơn mua hàng trên Odoo.\n{po_url}",
-                        )
+                    event_key = _po_sync_token(row, "state:purchase")
+                    if enqueue_approval_notice(
+                        sf, user_id=row.user_id, event_key=event_key,
+                        payload=f"✅ Đơn mua {po_name} đã được xác nhận thành Đơn mua hàng trên Odoo.\n{po_url}",
+                        binding_id=row.telegram_binding_id,
+                    ):
+                        enqueued_any = True
         except Exception as exc:
             logger.warning("PO approval sync failed for order %s: %s", row.order_id, type(exc).__name__)
+
+    if enqueued_any:
+        ReminderService(sf, client, encryption_key="").deliver_due(datetime.now(UTC))
