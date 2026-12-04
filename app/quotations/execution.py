@@ -1,6 +1,7 @@
 """Confirmed quotation outbox. A claimed write is never automatically replayed."""
 import json
 import logging
+import threading
 import time
 
 from sqlalchemy import Column, Float, Integer, String, Text
@@ -81,6 +82,20 @@ def result_text(result):
 
 
 class QuoteExecutionWorker(QuotePreparationWorker):
+    def _stage(self, user_id, op_id, stage):
+        logging.getLogger(__name__).info('Quote operation %s stage=%s', op_id, stage)
+        with self.sf() as db:
+            db.query(ActionOperation).filter_by(user_id=user_id, operation_id=op_id, status='in_progress').update(
+                {'error_message': 'stage: ' + stage})
+            db.commit()
+
+    def _heartbeat(self, user_id, op_id, stop):
+        while not stop.wait(20):
+            with self.sf() as db:
+                db.query(QuoteExecutionJob).filter_by(user_id=user_id, operation_id=op_id, status='executing').update(
+                    {'started_at': time.time()})
+                db.commit()
+
     def notify_pending(self):
         """Recover terminal results persisted before a crash, without replaying writes."""
         if not self.settings.TELEGRAM_BOT_TOKEN:
@@ -120,6 +135,7 @@ class QuoteExecutionWorker(QuotePreparationWorker):
                 client = TelegramClient(self.settings.TELEGRAM_BOT_TOKEN)
                 document = None
                 if result is not None:
+                    logging.getLogger(__name__).info('Quote operation %s stage=pdf_readback', op_id)
                     result = QuotationService(ctx.service.client, ctx.user.odoo_uid, ctx.secret)._readback(
                         result['id'], result['company_id'][0])
                     if getattr(self.settings, 'ENABLE_QUOTATION_APPROVAL_FLOW', False):
@@ -130,6 +146,7 @@ class QuoteExecutionWorker(QuotePreparationWorker):
                             logging.getLogger(__name__).warning('Quote approval status unavailable: %s', type(exc).__name__)
                         message = result_text(result)
                     try:
+                        logging.getLogger(__name__).info('Quote operation %s stage=pdf_render', op_id)
                         document = render_quotation_pdf(ctx, result)
                     except Exception as exc:
                         logging.getLogger(__name__).warning('Quote PDF unavailable: %s', type(exc).__name__)
@@ -139,6 +156,7 @@ class QuoteExecutionWorker(QuotePreparationWorker):
                     if recipient.tenant != tenant or recipient.database != database:
                         raise ValueError('Tài khoản Odoo đã thay đổi.')
                 send_started = True
+                logging.getLogger(__name__).info('Quote operation %s stage=telegram_dispatch', op_id)
                 if document:
                     from app.quotations.pdf_review import issue_sale_pdf_token, mark_pdf_token_delivered, sale_pdf_keyboard
 
@@ -171,6 +189,7 @@ class QuoteExecutionWorker(QuotePreparationWorker):
                         mark_pdf_token_delivered(self.sf, pdf_token, sent)
                 else:
                     client.send_message(scope.chat_id, message)
+                logging.getLogger(__name__).info('Quote operation %s stage=telegram_delivered', op_id)
             delivery = 'delivered'
         except Exception as exc:
             # A network failure after dispatch is ambiguous; never blindly resend.
@@ -200,13 +219,33 @@ class QuoteExecutionWorker(QuotePreparationWorker):
             db.commit()
         if not claimed:
             return
+        stop_heartbeat = threading.Event()
+        heartbeat = threading.Thread(target=self._heartbeat, args=(user_id, op_id, stop_heartbeat), daemon=True)
+        heartbeat.start()
+        create_dispatched = False
+        last_rpc = None
         try:
             with authenticated_context(self.request, user_id, scope) as ctx:
                 if ctx.user.tenant != tenant or ctx.user.database != database:
                     raise ValueError('Tài khoản Odoo đã thay đổi.')
                 begin_tracking(self.sf, user_id, op_id, tenant, database)
-                result = QuotationService(ctx.service.client, ctx.user.odoo_uid, ctx.secret).create(op_id, payload,
-                    on_created=lambda order_id, company_id: record_created(self.sf, user_id, op_id, order_id, company_id))
+                self._stage(user_id, op_id, 'preparing_read')
+                def mark_create_started():
+                    nonlocal create_dispatched
+                    self._stage(user_id, op_id, 'create_dispatched')
+                    create_dispatched = True
+                def mark_created(order_id, company_id):
+                    logging.getLogger(__name__).info('Quote operation %s stage=id_received order_id=%s', op_id, order_id)
+                    record_created(self.sf, user_id, op_id, order_id, company_id)
+                    self._stage(user_id, op_id, 'id_saved')
+                def record_rpc(model, method):
+                    nonlocal last_rpc
+                    last_rpc = f'{model}.{method}'
+                service = QuotationService(ctx.service.client, ctx.user.odoo_uid, ctx.secret)
+                service.on_rpc_started = record_rpc
+                result = service.create(op_id, payload,
+                    on_created=mark_created, on_create_started=mark_create_started)
+                self._stage(user_id, op_id, 'readback_complete')
                 result['url'] = tenant.rstrip('/') + f"/web#id={result['id']}&model=sale.order&view_type=form"
             status = 'completed'
             final = {'status': status, 'result': result}
@@ -215,9 +254,17 @@ class QuoteExecutionWorker(QuotePreparationWorker):
             with self.sf() as db:
                 link = db.get(QuotationRecordLink, (user_id, op_id))
                 created = bool(link and link.order_id)
-            status = 'unknown_result' if created or isinstance(exc, OdooNetworkError) else 'failed'
+            status = 'unknown_result' if created or (create_dispatched and isinstance(exc, OdooNetworkError)) else 'failed'
             error = error_summary(exc)
+            if isinstance(exc, OdooNetworkError) and last_rpc:
+                error = f'RPC {last_rpc} failed before response: {error}'
+            logging.getLogger(__name__).warning('Quote operation %s failed phase=%s rpc=%s status=%s error_type=%s',
+                op_id, 'after_create' if created else 'create' if create_dispatched else 'precreate',
+                last_rpc or 'none', status, type(exc).__name__)
             final = {'status': status, 'result': exc.details} if status == 'failed' and isinstance(exc, QuotationMissingFields) else None
+        finally:
+            stop_heartbeat.set()
+            heartbeat.join(timeout=1)
         with self.sf() as db:
             db.query(QuoteExecutionJob).filter_by(operation_id=op_id, user_id=user_id).update({'status': status})
             db.query(ActionOperation).filter(ActionOperation.user_id == user_id, ActionOperation.operation_id == op_id,

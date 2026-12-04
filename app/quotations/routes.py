@@ -102,6 +102,26 @@ def lookup(user_id: int, request: Request, kind: str, query: str = "", company_i
             raise HTTPException(400, str(exc)) from exc
 
 
+@router.get("/approval-feedback-context")
+def approval_feedback_context(user_id: int, request: Request,
+                              binding: TelegramScope = Depends(query_scope)):
+    """Only indicate whether this bound chat has a current approver PDF button."""
+    from app.quotations.pdf_review import QuotationPdfToken, TOKEN_TTL_SECONDS
+    from app.reporting.context import bound_telegram_user
+    import time
+
+    enabled(request)
+    with request.app.state.session_factory() as db:
+        user = bound_telegram_user(db, user_id, binding)
+        count = db.query(QuotationPdfToken).filter_by(
+            role="approver", user_id=user_id, tenant=user.tenant,
+            database=user.database, chat_id=binding.chat_id,
+            telegram_binding_id=binding.telegram_binding_id, active=1,
+        ).filter(QuotationPdfToken.message_id.is_not(None),
+                 QuotationPdfToken.created_at >= time.time() - TOKEN_TTL_SECONDS).count()
+    return {"has_approver_pdf": count > 0}
+
+
 @router.post("/prepare")
 def prepare(user_id: int, body: PrepareRequest, request: Request):
     enabled(request)

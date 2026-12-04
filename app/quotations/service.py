@@ -69,6 +69,7 @@ def _m2o(value: Any) -> int | None:
 class QuotationService:
     def __init__(self, client: OdooClient, uid: int, secret: str):
         self.client, self.uid, self.secret = client, uid, secret
+        self.on_rpc_started = None
         self._schemas: dict[str, dict] = {}
         self._records: dict = {}
         self._company_cache: dict = {}
@@ -77,6 +78,8 @@ class QuotationService:
     def _rpc(self, model: str, method: str, args: list, company_id: int | None = None, **kwargs):
         if company_id:
             kwargs["context"] = {**kwargs.get('context', {}), "allowed_company_ids": [company_id], "force_company": company_id}
+        if self.on_rpc_started:
+            self.on_rpc_started(model, method)
         return self.client.execute(self.uid, self.secret, model, method, args, kwargs)
 
     def _schema(self, model: str) -> dict:
@@ -703,7 +706,7 @@ class QuotationService:
     def _readback(self, order_id: int, company_id: int) -> dict:
         fields = [f for f in dict.fromkeys(['id', 'name', 'state', 'write_date', *sorted(ORDER_FIELDS), 'date_order', 'amount_untaxed', 'amount_tax', 'amount_total', 'order_line']) if f in self._schema('sale.order') or f == 'id']
         order = self._record("sale.order", order_id, company_id, fields)
-        line_fields = [f for f in ["id", "product_id", "name", "product_uom_qty", "price_unit", "tax_id", "tax_ids", "price_subtotal", "price_total", "product_uom", "product_uom_id", "customer_lead"] if f in self._schema("sale.order.line") or f == "id"]
+        line_fields = [f for f in ["id", "write_date", "product_id", "name", "product_uom_qty", "price_unit", "tax_id", "tax_ids", "price_subtotal", "price_total", "product_uom", "product_uom_id", "customer_lead"] if f in self._schema("sale.order.line") or f == "id"]
         order["lines"] = self._rpc("sale.order.line", "read", [order.get("order_line", [])], company_id, fields=line_fields) if order.get("order_line") else []
         order["url"] = f"{self.client.url}/web#id={order_id}&model=sale.order&view_type=form"
         return order
@@ -742,7 +745,7 @@ class QuotationService:
         if not isinstance(operation_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{6,128}", operation_id):
             raise QuotationValidationError("operation_id không hợp lệ.")
 
-    def create(self, operation_id: str, payload: dict, on_created=None) -> dict:
+    def create(self, operation_id: str, payload: dict, on_created=None, on_create_started=None) -> dict:
         self._operation(operation_id)
         prepared = self.prepare(payload)
         if prepared["status"] != "ready":
@@ -754,6 +757,8 @@ class QuotationService:
         values = prepared["values"]
         values["state"] = "draft"
         company_id = values["company_id"]
+        if on_create_started:
+            on_create_started()
         try:
             order_id = self._rpc("sale.order", "create", [values], company_id)
         except (OdooAccessError, OdooNetworkError):
