@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import Field
 
 from app.internal.security import verify_agent_secret
-from app.odoo.client import OdooAccessError, OdooNetworkError
+from app.odoo.client import OdooAccessError, OdooError, OdooNetworkError
 from app.quotations.approval import read_approval_status
 from app.quotations.service import QuotationService, QuotationValidationError
 from app.reporting.context import authenticated_context
@@ -222,6 +222,8 @@ def pdf_retry(user_id: int, body: PdfRetryRequest, request: Request):
             raise HTTPException(503, "Không thể kết nối Odoo.") from exc
         except QuotationValidationError as exc:
             raise HTTPException(400, str(exc)) from exc
+        except OdooError as exc:
+            raise HTTPException(502, str(exc)) from exc
 
 
 @router.post("/pdf-open")
@@ -238,6 +240,8 @@ def pdf_open(user_id: int, body: PdfTokenRequest, request: Request):
             raise HTTPException(503, "Không thể kết nối Odoo.") from exc
         except QuotationValidationError as exc:
             raise HTTPException(400, str(exc)) from exc
+        except OdooError as exc:
+            raise HTTPException(502, str(exc)) from exc
 
 
 @router.post("/pdf-edit")
@@ -264,6 +268,8 @@ def pdf_edit(user_id: int, body: PdfEditRequest, request: Request):
             raise HTTPException(503, "Không thể kết nối Odoo.") from exc
         except QuotationValidationError as exc:
             raise HTTPException(400, str(exc)) from exc
+        except OdooError as exc:
+            raise HTTPException(502, str(exc)) from exc
 
 
 @router.post("/approval-submit")
@@ -280,6 +286,8 @@ def approval_submit(user_id: int, body: PdfTokenRequest, request: Request):
             raise HTTPException(503, "Không thể kết nối Odoo.") from exc
         except QuotationValidationError as exc:
             raise HTTPException(400, str(exc)) from exc
+        except OdooError as exc:
+            raise HTTPException(502, str(exc)) from exc
 
 
 @router.post("/approval-open")
@@ -296,6 +304,8 @@ def approval_open(user_id: int, body: PdfTokenRequest, request: Request):
             raise HTTPException(503, "Không thể kết nối Odoo.") from exc
         except QuotationValidationError as exc:
             raise HTTPException(400, str(exc)) from exc
+        except OdooError as exc:
+            raise HTTPException(502, str(exc)) from exc
 
 
 @router.post("/approval-decision")
@@ -314,3 +324,5 @@ def approval_decision(user_id: int, body: ApprovalDecisionRequest, request: Requ
             raise HTTPException(503, "Không thể kết nối Odoo.") from exc
         except QuotationValidationError as exc:
             raise HTTPException(400, str(exc)) from exc
+        except OdooError as exc:
+            raise HTTPException(502, str(exc)) from exc

@@ -105,17 +105,17 @@ def environment(monkeypatch, linked):
 def test_sale_who_is_also_approver_does_not_auto_approve():
     adapter = QuotationApproval(Mock(), 5, 'mock', 3)
     state = {'status': 'not_requested', 'rules': [{
-        'id': 14, 'can_validate': True, 'notification_order': 1,
+        'id': 14, 'can_validate': True, 'notification_order': 1, 'approver_ids': [5],
     }], 'requests': [], 'entries': []}
     pending = deepcopy(state)
     pending['status'] = 'pending'
     pending['requests'] = [{'id': 901}]
     adapter.inspect = Mock(side_effect=[state, pending, pending])
     adapter.call = Mock(return_value=901)
-    adapter.ensure_request_activities = Mock()
+    adapter.ensure_request_activities = Mock(return_value={5: 77})
     assert adapter.request(97)['status'] == 'pending'
     adapter.call.assert_called_once_with(
-        'studio.approval.request', 'create', [{'rule_id': 14, 'res_id': 97}],
+        'studio.approval.request', 'create', [{'rule_id': 14, 'res_id': 97, 'mail_activity_id': 77}],
     )
 
 
