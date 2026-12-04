@@ -5,7 +5,7 @@ unknown writes undergoing reconciliation, and undelivered Telegram notifications
 Used to gate account-switching operations.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import or_
@@ -223,10 +223,7 @@ class WorkspaceActivityTracker:
             ActionOperation.status.in_(["in_progress", "unknown_result"]),
         )
         if account_id is not None:
-            op_query = op_query.filter(
-                (ActionOperation.google_account_id == account_id)
-                | (ActionOperation.google_account_id.is_(None))
-            )
+            op_query = op_query.filter(ActionOperation.google_account_id == account_id)
         for op in op_query.all():
             if op.operation_id not in seen_refs:
                 seen_refs.add(op.operation_id)
@@ -242,19 +239,24 @@ class WorkspaceActivityTracker:
                     "is_reconciling": op.status == "unknown_result",
                 })
 
-        # 4. Check undelivered Telegram updates
+        # 4. Check undelivered Telegram updates (ignore terminal failed/completed rows
+        #    and stale orphaned updates older than 10 minutes so they cannot permanently
+        #    deadlock Google account switching or deletion).
+        tg_cutoff = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=10)
         tg_query = db.query(TelegramUpdate).filter(
             TelegramUpdate.user_id == user_id,
-            (
-                TelegramUpdate.status.in_(["pending", "processing_ai", "ai_received", "retry_wait"])
-                | TelegramUpdate.delivery_status.in_(["sending", "delivery_unknown"])
+            TelegramUpdate.status.notin_(["failed", "completed"]),
+            or_(
+                TelegramUpdate.status.in_(["pending", "processing_ai", "ai_received", "retry_wait"]),
+                TelegramUpdate.delivery_status.in_(["sending", "delivery_unknown"]),
+            ),
+            or_(
+                TelegramUpdate.updated_at.is_(None),
+                TelegramUpdate.updated_at >= tg_cutoff,
             ),
         )
         if account_id is not None:
-            tg_query = tg_query.filter(
-                (TelegramUpdate.google_account_id == account_id)
-                | (TelegramUpdate.google_account_id.is_(None))
-            )
+            tg_query = tg_query.filter(TelegramUpdate.google_account_id == account_id)
         for tg in tg_query.all():
             ref = f"tg_update_{tg.update_id}"
             if ref not in seen_refs:
