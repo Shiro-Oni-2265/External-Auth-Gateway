@@ -26,7 +26,7 @@ class Client:
             return [{'id': 85, 'name': 'S00086', 'state': 'draft'}] if self.visible else []
         if model == 'studio.approval.request':
             if method == 'create':
-                assert args == [{'rule_id': 14, 'res_id': 85}]
+                assert args == [{'rule_id': 14, 'res_id': 85, 'mail_activity_id': 1}]
                 self.requests = [{'id': 1, 'rule_id': [14, 'Approval'], 'res_id': 85}]
                 return 1
             return self.requests
@@ -138,7 +138,7 @@ def test_request_not_reported_pending_if_odoo_did_not_persist_it(setup):
     client.execute = no_persist
     with pytest.raises(OdooError, match='chưa xác nhận'):
         service.request(85)
-    assert not client.requests and not client.activities
+    assert not client.requests
 
 
 def test_unauthorized_approver_cannot_grant(setup):

@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import Field
 
 from app.internal.security import verify_agent_secret
-from app.odoo.client import OdooAccessError, OdooNetworkError
+from app.odoo.client import OdooAccessError, OdooError, OdooNetworkError
 from app.quotations.approval import read_approval_status
 from app.quotations.service import QuotationService, QuotationValidationError
 from app.reporting.context import authenticated_context
@@ -100,6 +100,26 @@ def lookup(user_id: int, request: Request, kind: str, query: str = "", company_i
             raise HTTPException(503, "Không thể kết nối Odoo.") from exc
         except QuotationValidationError as exc:
             raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/approval-feedback-context")
+def approval_feedback_context(user_id: int, request: Request,
+                              binding: TelegramScope = Depends(query_scope)):
+    """Only indicate whether this bound chat has a current approver PDF button."""
+    from app.quotations.pdf_review import QuotationPdfToken, TOKEN_TTL_SECONDS
+    from app.reporting.context import bound_telegram_user
+    import time
+
+    enabled(request)
+    with request.app.state.session_factory() as db:
+        user = bound_telegram_user(db, user_id, binding)
+        count = db.query(QuotationPdfToken).filter_by(
+            role="approver", user_id=user_id, tenant=user.tenant,
+            database=user.database, chat_id=binding.chat_id,
+            telegram_binding_id=binding.telegram_binding_id, active=1,
+        ).filter(QuotationPdfToken.message_id.is_not(None),
+                 QuotationPdfToken.created_at >= time.time() - TOKEN_TTL_SECONDS).count()
+    return {"has_approver_pdf": count > 0}
 
 
 @router.post("/prepare")
@@ -202,6 +222,8 @@ def pdf_retry(user_id: int, body: PdfRetryRequest, request: Request):
             raise HTTPException(503, "Không thể kết nối Odoo.") from exc
         except QuotationValidationError as exc:
             raise HTTPException(400, str(exc)) from exc
+        except OdooError as exc:
+            raise HTTPException(502, str(exc)) from exc
 
 
 @router.post("/pdf-open")
@@ -218,6 +240,8 @@ def pdf_open(user_id: int, body: PdfTokenRequest, request: Request):
             raise HTTPException(503, "Không thể kết nối Odoo.") from exc
         except QuotationValidationError as exc:
             raise HTTPException(400, str(exc)) from exc
+        except OdooError as exc:
+            raise HTTPException(502, str(exc)) from exc
 
 
 @router.post("/pdf-edit")
@@ -244,6 +268,8 @@ def pdf_edit(user_id: int, body: PdfEditRequest, request: Request):
             raise HTTPException(503, "Không thể kết nối Odoo.") from exc
         except QuotationValidationError as exc:
             raise HTTPException(400, str(exc)) from exc
+        except OdooError as exc:
+            raise HTTPException(502, str(exc)) from exc
 
 
 @router.post("/approval-submit")
@@ -260,6 +286,8 @@ def approval_submit(user_id: int, body: PdfTokenRequest, request: Request):
             raise HTTPException(503, "Không thể kết nối Odoo.") from exc
         except QuotationValidationError as exc:
             raise HTTPException(400, str(exc)) from exc
+        except OdooError as exc:
+            raise HTTPException(502, str(exc)) from exc
 
 
 @router.post("/approval-open")
@@ -276,6 +304,8 @@ def approval_open(user_id: int, body: PdfTokenRequest, request: Request):
             raise HTTPException(503, "Không thể kết nối Odoo.") from exc
         except QuotationValidationError as exc:
             raise HTTPException(400, str(exc)) from exc
+        except OdooError as exc:
+            raise HTTPException(502, str(exc)) from exc
 
 
 @router.post("/approval-decision")
@@ -294,3 +324,5 @@ def approval_decision(user_id: int, body: ApprovalDecisionRequest, request: Requ
             raise HTTPException(503, "Không thể kết nối Odoo.") from exc
         except QuotationValidationError as exc:
             raise HTTPException(400, str(exc)) from exc
+        except OdooError as exc:
+            raise HTTPException(502, str(exc)) from exc

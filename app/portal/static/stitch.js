@@ -27,6 +27,122 @@ function submitAction(action, values = {}) {
   form.submit();
 }
 
+let drainingTimer = null;
+
+function updateTargetSwitchButton(accountId, labelText) {
+  if (!accountId) return;
+  const btn = document.querySelector(`[data-stitch-action="activate"][data-account-id="${accountId}"]`);
+  if (!btn) return;
+  if (!btn.dataset.originalLabel) btn.dataset.originalLabel = btn.textContent.trim();
+  btn.textContent = labelText || btn.dataset.originalLabel;
+}
+
+function stopDrainingPoll() {
+  if (drainingTimer) {
+    clearTimeout(drainingTimer);
+    drainingTimer = null;
+  }
+}
+
+async function pollDrainingStatus() {
+  stopDrainingPoll();
+  if (!context.draining) return;
+  if (document.hidden) return;
+  try {
+    const response = await fetch("/connections/google/accounts", { cache: "no-store", headers: { Accept: "application/json" } });
+    if (response.status === 401) {
+      feedback("Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.", true);
+      return;
+    }
+    if (!response.ok) {
+      drainingTimer = setTimeout(pollDrainingStatus, 3000);
+      return;
+    }
+    const data = await response.json();
+    context.selectionVersion = data.selection_version ?? context.selectionVersion;
+    context.targetAccountId = data.target_account_id;
+    context.draining = data.state === "draining";
+
+    if (!context.draining) {
+      location.reload();
+      return;
+    }
+
+    const targetAcc = (data.accounts || []).find(a => String(a.id) === String(data.target_account_id));
+    const targetLabel = targetAcc?.email || `tài khoản #${data.target_account_id}`;
+    const blockers = data.blockers || [];
+
+    if (data.can_switch || blockers.length === 0) {
+      updateTargetSwitchButton(data.target_account_id, "Xác nhận chuyển ngay");
+      feedback(`Các tác vụ đã hoàn tất! Bấm "Xác nhận chuyển ngay" để chuyển sang ${targetLabel}.`);
+      return;
+    }
+
+    const reason = blockers.map(item => item.description || item.reference_id).filter(Boolean).join("; ");
+    updateTargetSwitchButton(data.target_account_id, "Đang chờ tác vụ...");
+    feedback(`Đang chờ hoàn tất ${blockers.length} tác vụ trước khi chuyển sang ${targetLabel}: ${reason} (tự động cập nhật...)`);
+    drainingTimer = setTimeout(pollDrainingStatus, 2500);
+  } catch {
+    drainingTimer = setTimeout(pollDrainingStatus, 3500);
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && context.draining && !drainingTimer) {
+    pollDrainingStatus();
+  }
+});
+
+async function switchGoogleAccount(button) {
+  if (button.disabled) return;
+  const accountId = button.dataset.accountId;
+  const step = context.draining && String(context.targetAccountId) === accountId ? "confirm" : "activate";
+  button.disabled = true;
+  try {
+    const response = await fetch("/connections/google/accounts/" + accountId + "/" + step + "?current_version=" + context.selectionVersion, {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded", "X-CSRF-Token": context.csrf },
+      body: new URLSearchParams({ csrf_token: context.csrf }),
+    });
+    if (response.status === 401) throw new Error("Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.");
+    const result = await response.json();
+    if (!response.ok) {
+      const detail = result.detail;
+      const reason = (detail?.blockers || []).map(item => item.description || item.reference_id).filter(Boolean).join(", ");
+      if (detail?.code === "ACCOUNT_BUSY") {
+        pollDrainingStatus();
+      }
+      throw new Error((typeof detail === "string" ? detail : detail?.message || "Không thể chuyển tài khoản Google.") + (reason ? " " + reason : ""));
+    }
+    if (result.status === "switched" || result.status === "already_active") {
+      stopDrainingPoll();
+      location.reload();
+      return;
+    }
+    if (result.status === "busy" || result.status === "ready_to_switch") {
+      context.draining = true;
+      context.targetAccountId = result.target_account_id;
+      context.selectionVersion = result.selection_version;
+      const reason = (result.blockers || []).map(item => item.description || item.reference_id).filter(Boolean).join(", ");
+      if (result.status === "busy") {
+        updateTargetSwitchButton(result.target_account_id, "Đang chờ tác vụ...");
+        feedback("Chưa đổi tài khoản vì tài khoản hiện tại còn tác vụ đang xử lý: " + reason + " — hệ thống đang tự động theo dõi và sẽ báo ngay khi xong.");
+        drainingTimer = setTimeout(pollDrainingStatus, 2500);
+      } else {
+        stopDrainingPoll();
+        updateTargetSwitchButton(result.target_account_id, "Xác nhận chuyển ngay");
+        feedback('Tài khoản đã sẵn sàng. Bấm "Xác nhận chuyển ngay" để hoàn tất chuyển.');
+      }
+      return;
+    }
+    throw new Error("Gateway chưa xác nhận chuyển tài khoản. Vui lòng tải lại trang.");
+  } catch (error) {
+    feedback(error instanceof Error ? error.message : "Không thể kết nối Gateway.", true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 const themeSwitch = document.querySelector("[data-stitch-theme-switch]");
 
 function applyTheme(theme) {
@@ -74,9 +190,10 @@ document.querySelector("[data-stitch-search-button]")?.addEventListener("click",
 
 for (const button of document.querySelectorAll('[data-stitch-action="activate"]')) {
   if (button.dataset.accountStatus !== "connected") {
-    button.disabled = true;
+    button.dataset.stitchAction = "reconnect";
     button.textContent = "Cần kết nối lại";
     button.title = "Tài khoản Google cần được kết nối lại";
+    button.setAttribute("aria-label", "Kết nối lại " + button.dataset.accountEmail);
   }
 }
 function renderWorkspaceApps(isDarkTheme) {
@@ -136,7 +253,10 @@ function renderWorkspaceApps(isDarkTheme) {
   }
 }
 if (context.error && !document.getElementById("odooLoginForm")) feedback(context.error, true);
-if (context.draining) feedback("Đang chờ tác vụ hoàn tất. Chọn lại tài khoản khi các tác vụ đã kết thúc.");
+if (context.draining) {
+  feedback("Đang kiểm tra trạng thái tác vụ chờ chuyển tài khoản...");
+  pollDrainingStatus();
+}
 
 let telegramBusy = false;
 let telegramTimer;
@@ -316,19 +436,40 @@ if (initialQr && context.telegramConfigured && !context.telegramLinked) {
   verifyTelegram(initialVerifyBtn, { silent: true });
 }
 
-document.addEventListener("click", event => {
+document.addEventListener("click", async event => {
   const button = event.target.closest("[data-stitch-action]");
   if (!button) return;
   event.preventDefault();
   const action = button.dataset.stitchAction;
   if (action === "logout") submitAction("/auth/logout");
   if (action === "add") submitAction("/connections/google/start", { mode: "add" });
+  if (action === "reconnect") {
+    submitAction("/connections/google/start", { mode: "reconnect", account_id: button.dataset.accountId });
+  }
   if (action === "activate") {
-    const step = context.draining ? "confirm" : "activate";
-    submitAction(`/connections/google/accounts/${button.dataset.accountId}/${step}?current_version=${context.selectionVersion}`);
+    await switchGoogleAccount(button);
   }
   if (action === "delete" && window.confirm(`Xóa tài khoản Google ${button.dataset.accountEmail}?`)) {
-    submitAction(`/connections/google/accounts/${button.dataset.accountId}/delete`);
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      const response = await fetch(`/connections/google/accounts/${button.dataset.accountId}/delete`, {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded", "X-CSRF-Token": context.csrf },
+        body: new URLSearchParams({ csrf_token: context.csrf }),
+      });
+      if (response.status === 401) throw new Error("Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.");
+      const result = await response.json();
+      if (!response.ok || result.status !== "success") {
+        const detail = result.detail;
+        throw new Error(typeof detail === "string" ? detail : detail?.message || "Không thể xóa tài khoản Google. Vui lòng thử lại.");
+      }
+      location.reload();
+    } catch (error) {
+      feedback(error instanceof Error ? error.message : "Không thể kết nối Gateway.", true);
+    } finally {
+      button.disabled = false;
+    }
   }
   if (action === "disconnect-telegram" && window.confirm("Ngắt kết nối Telegram?")) {
     submitAction("/connections/telegram/disconnect");

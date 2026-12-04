@@ -1,4 +1,4 @@
-"""Native Studio approval of sending a quotation, never sale-order confirmation.
+"""Native Studio approval state for versioned quotation PDF decisions.
 
 Contracts verified against this tenant's web_studio approval service (Odoo 19).
 Discovery is read-only. check_approval and set_approval are write operations and
@@ -8,8 +8,7 @@ from datetime import date
 
 from app.odoo.client import OdooAccessError, OdooError
 
-# User chose to keep native Odoo rules unchanged. Reuse the existing internal
-# decision protecting confirmation as an additional Gateway-only send gate.
+# Reuse the tenant's Studio rule on the standard sale confirmation action.
 APPROVAL_METHOD = 'action_confirm'
 
 
@@ -122,13 +121,22 @@ class QuotationApproval:
                 # check_approval approves immediately for an authorized caller.
                 # Create Studio's request record instead; approval remains a
                 # separate, explicit set_approval action by the approver.
+                activities = self.ensure_request_activities(record_id, state) or {}
                 order = min(int(rule.get('notification_order') or 1)
                             for rule in state['rules'])
                 stage = [rule for rule in state['rules']
                          if int(rule.get('notification_order') or 1) == order]
+                default_activity_id = next(iter(activities.values()), None)
                 for rule in stage:
-                    self.call('studio.approval.request', 'create', [{
-                        'rule_id': rule['id'], 'res_id': record_id}])
+                    activity_id = next(
+                        (activities[uid] for uid in (rule.get('approver_ids') or [])
+                         if uid in activities),
+                        default_activity_id,
+                    )
+                    vals = {'rule_id': rule['id'], 'res_id': record_id}
+                    if activity_id is not None:
+                        vals['mail_activity_id'] = activity_id
+                    self.call('studio.approval.request', 'create', [vals])
             else:
                 self.call('studio.approval.rule', 'check_approval',
                     ['sale.order', record_id, APPROVAL_METHOD, False])
@@ -163,11 +171,11 @@ class QuotationApproval:
         rows = self.call('mail.activity', 'search_read', [[
             ('res_model', '=', 'sale.order'), ('res_id', '=', record_id),
             ('user_id', 'in', recipients)]], fields=['id', 'user_id', 'summary'])
-        notified = {row['user_id'][0] for row in rows
+        existing = {row['user_id'][0]: row['id'] for row in rows
                     if 'grant' in str(row.get('summary') or '').casefold()}
-        missing = set(recipients) - notified
+        missing = set(recipients) - set(existing)
         if not missing:
-            return
+            return existing
         model = self.call('ir.model', 'search_read', [[('model', '=', 'sale.order')]],
             fields=['id'], limit=2)
         todo = self.call('ir.model.data', 'search_read', [[
@@ -184,8 +192,10 @@ class QuotationApproval:
             ('res_model', '=', 'sale.order'), ('res_id', '=', record_id),
             ('user_id', 'in', recipients), ('summary', '=', 'Grant Approval')]],
             fields=['id', 'user_id'])
-        if {row['user_id'][0] for row in confirmed} != set(recipients):
+        by_user = {row['user_id'][0]: row['id'] for row in confirmed}
+        if set(by_user) != set(recipients):
             raise OdooError('Chưa xác minh đủ activity Odoo cho người duyệt.')
+        return by_user
 
     def decide(self, record_id, rule_id, approved):
         state = self.inspect(record_id)

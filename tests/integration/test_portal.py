@@ -115,6 +115,45 @@ def test_portal_dashboard_requires_login(portal_client):
     assert res.headers["location"] == "/login"
 
 
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_selected_google_account_requiring_reconnect_has_actions(portal_client, theme):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from app.auth.routes import get_auth_service
+    from app.auth.service import AuthenticatedUser
+    from app.models import GoogleAccountSelection, GoogleConnection
+
+    client, factory = portal_client
+    with factory() as db:
+        user = db.query(User).filter_by(odoo_uid=77).one()
+        identity = AuthenticatedUser(
+            id=user.id, tenant=user.tenant, database=user.database, odoo_uid=77,
+            login=user.login, name=user.name, partner_id=None, tz=user.tz, active=True,
+        )
+        connection = GoogleConnection(
+            user_id=user.id, google_sub="reconnect-sub", email="reconnect@example.com",
+            status="reconnect_required", scopes="", encrypted_access_token="unused",
+            expires_at=datetime.now(UTC),
+        )
+        db.add(connection)
+        db.flush()
+        account_id = connection.id
+        db.add(GoogleAccountSelection(user_id=user.id, active_account_id=account_id,
+                                      selection_version=1, state="accepting"))
+        db.commit()
+    auth = MagicMock()
+    auth.get_user_by_session.return_value = (identity, SimpleNamespace(csrf_secret="csrf"))
+    client.app.dependency_overrides[get_auth_service] = lambda: auth
+    client.cookies.set("session_id", "test-session")
+    response = client.get("/?theme=" + theme)
+    assert response.status_code == 200
+    assert 'data-account-status="reconnect_required"' in response.text
+    assert f'data-account-id="{account_id}"' in response.text
+    assert 'data-stitch-action="delete"' in response.text
+    assert "Đang hoạt động" not in response.text
+
+
 def test_portal_dashboard_renders_authenticated_user(portal_client):
     client, session_factory = portal_client
     mock_odoo = MagicMock()

@@ -213,8 +213,17 @@ class PurchaseStudioApproval:
             raise OdooAccessError("Đơn mua đã có kết quả phê duyệt; không tạo lại yêu cầu.")
         if state["status"] == "not_requested":
             if any(rule.get("can_validate") is True for rule in state["rules"]):
+                activities = self._ensure_activities(record_id, state) or {}
+                default_activity_id = next(iter(activities.values()), None)
                 for rule in state["rules"]:
-                    self._call("studio.approval.request", "create", [{"rule_id": rule["id"], "res_id": record_id}])
+                    activity_id = next(
+                        (activities[uid] for uid in (rule.get("approver_ids") or []) if uid in activities),
+                        default_activity_id,
+                    )
+                    vals: dict[str, Any] = {"rule_id": rule["id"], "res_id": record_id}
+                    if activity_id is not None:
+                        vals["mail_activity_id"] = activity_id
+                    self._call("studio.approval.request", "create", [vals])
             else:
                 self._call("studio.approval.rule", "check_approval", ["purchase.order", record_id, self.METHOD, False])
             state = self.inspect(record_id)
@@ -223,10 +232,10 @@ class PurchaseStudioApproval:
         self._ensure_activities(record_id, state)
         return self.inspect(record_id)
 
-    def _ensure_activities(self, record_id: int, state: dict[str, Any]) -> None:
+    def _ensure_activities(self, record_id: int, state: dict[str, Any]) -> dict[int, int]:
         recipients = self.approver_uids(state)
         if not recipients:
-            return
+            return {}
         try:
             existing = self._call(
                 "mail.activity",
@@ -234,10 +243,14 @@ class PurchaseStudioApproval:
                 [[("res_model", "=", "purchase.order"), ("res_id", "=", record_id), ("user_id", "in", recipients)]],
                 fields=["id", "user_id", "summary"],
             )
-            notified = {r["user_id"][0] for r in existing if "grant" in str(r.get("summary") or "").casefold()}
-            missing = set(recipients) - notified
+            by_user = {
+                r["user_id"][0]: r["id"]
+                for r in existing
+                if "grant" in str(r.get("summary") or "").casefold()
+            }
+            missing = set(recipients) - set(by_user)
             if not missing:
-                return
+                return by_user
             model = self._call("ir.model", "search_read", [[("model", "=", "purchase.order")]], fields=["id"], limit=1)
             todo = self._call(
                 "ir.model.data",
@@ -248,7 +261,7 @@ class PurchaseStudioApproval:
             )
             if len(model) == 1 and len(todo) == 1:
                 for uid in sorted(missing):
-                    self._call("mail.activity", "create", [{
+                    created_id = self._call("mail.activity", "create", [{
                         "res_model_id": model[0]["id"],
                         "res_id": record_id,
                         "activity_type_id": todo[0]["res_id"],
@@ -256,8 +269,12 @@ class PurchaseStudioApproval:
                         "summary": "Grant Approval",
                         "date_deadline": date.today().isoformat(),
                     }])
+                    if isinstance(created_id, int):
+                        by_user[uid] = created_id
+            return by_user
         except OdooError as exc:
             logger.warning("Could not ensure PO approval activities: %s", type(exc).__name__)
+            return {}
 
     def decide(self, record_id: int, *, approved: bool) -> dict[str, Any]:
         state = self.inspect(record_id)

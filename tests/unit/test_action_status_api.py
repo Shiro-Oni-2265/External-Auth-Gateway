@@ -134,6 +134,27 @@ def test_action_status_completed_returns_result(action_status_env):
         assert data["result"]["summary"] == "Họp chiến lược"
 
 
+def test_manually_closed_quote_remains_terminal_and_does_not_expose_audit(action_status_env):
+    client, settings, session_factory, user_id = action_status_env
+    operation_id = 'op_' + 'a' * 24
+    with session_factory() as db:
+        db.add(ActionOperation(operation_id=operation_id, user_id=user_id,
+            action='sales.quotation.create', payload_hash='fixture',
+            telegram_binding_id='bind_action_status_1', status='manual_closed_unknown',
+            result_json=json.dumps({'manual_resolution': {'actor': 'operator', 'reason': 'reviewed'}})))
+        db.commit()
+    headers = {'Authorization': f'Bearer {settings.AGENT_TO_GATEWAY_SECRET}'}
+    with patch('app.internal.routes._verify_odoo_account', return_value={'id': 20, 'login': 'user@test.local'}), \
+         patch('app.odoo.service.OdooService.compute_permissions', return_value=['sales.create']):
+        response = client.get(f'/internal/v1/users/{user_id}/actions/{operation_id}',
+            params={'telegram_user_id': 888999, 'chat_id': 888999,
+                    'telegram_binding_id': 'bind_action_status_1'}, headers=headers)
+    assert response.status_code == 200
+    assert response.json()['status'] == 'manual_closed_unknown'
+    assert response.json()['result'] is None
+    assert 'operator' not in response.text
+
+
 def test_action_status_rejects_binding_mismatch(action_status_env):
     client, settings, session_factory, user_id = action_status_env
     headers = {"Authorization": f"Bearer {settings.AGENT_TO_GATEWAY_SECRET}"}

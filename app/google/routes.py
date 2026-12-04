@@ -203,6 +203,13 @@ def list_google_accounts(
         }
 
 
+def _wants_html(request: Request) -> bool:
+    accept = request.headers.get("Accept", "")
+    if "application/json" in accept and "text/html" not in accept:
+        return False
+    return "text/html" in accept or "form" in request.headers.get("Content-Type", "")
+
+
 @router.post("/connections/google/accounts/{account_id}/activate")
 def activate_google_account(
     account_id: int,
@@ -212,7 +219,7 @@ def activate_google_account(
     current_version: int | None = Query(None),
 ):
     """Switch atomically when idle. A pending switch requires explicit confirmation."""
-    is_html = "text/html" in request.headers.get("Accept", "") or "form" in request.headers.get("Content-Type", "")
+    is_html = _wants_html(request)
     with google_service.session_factory() as db:
         try:
             result = AccountSelectionManager.request_switch(
@@ -251,20 +258,14 @@ def confirm_google_account_switch(
                 db, current_user.id, account_id, current_version=current_version
             )
         except SwitchLockError as exc:
-            is_html = "text/html" in request.headers.get("Accept", "") or "form" in request.headers.get(
-                "Content-Type", ""
-            )
-            if is_html:
+            if _wants_html(request):
                 return RedirectResponse("/?" + urlencode({"error": exc.message}), status_code=303)
             raise HTTPException(
                 status_code=409,
                 detail={"code": exc.code, "message": exc.message, "blockers": exc.blockers},
             ) from exc
 
-        is_html = "text/html" in request.headers.get("Accept", "") or "form" in request.headers.get(
-            "Content-Type", ""
-        )
-        if is_html:
+        if _wants_html(request):
             return RedirectResponse(url="/?status=account_switched", status_code=303)
         return {
             "status": "switched",
@@ -283,7 +284,7 @@ def resume_google_account(
     google_service: GoogleOAuthService = Depends(get_google_oauth_service),
     current_version: int | None = Query(None),
 ):
-    is_html = "text/html" in request.headers.get("Accept", "") or "form" in request.headers.get("Content-Type", "")
+    is_html = _wants_html(request)
     with google_service.session_factory() as db:
         try:
             res = AccountSelectionManager.resume_current(db, current_user.id, current_version=current_version)
@@ -306,20 +307,14 @@ def disconnect_google_account(
     try:
         google_service.disconnect(user_id=current_user.id, google_account_id=account_id)
     except GoogleOAuthError as exc:
-        is_html = "text/html" in request.headers.get("Accept", "") or "form" in request.headers.get(
-            "Content-Type", ""
-        )
-        if is_html:
+        if _wants_html(request):
             return RedirectResponse(url="/?error=disconnect_blocked", status_code=303)
         raise HTTPException(
             status_code=409,
             detail={"code": "ACCOUNT_BUSY", "message": str(exc)},
         ) from exc
 
-    is_html = "text/html" in request.headers.get("Accept", "") or "form" in request.headers.get(
-        "Content-Type", ""
-    )
-    if is_html:
+    if _wants_html(request):
         return RedirectResponse(url="/", status_code=303)
     return {"status": "success", "message": "Google account disconnected successfully"}
 
@@ -334,20 +329,14 @@ def delete_google_account(
     try:
         google_service.delete(user_id=current_user.id, google_account_id=account_id)
     except GoogleOAuthError as exc:
-        is_html = "text/html" in request.headers.get("Accept", "") or "form" in request.headers.get(
-            "Content-Type", ""
-        )
-        if is_html:
+        if _wants_html(request):
             return RedirectResponse(url="/?error=delete_blocked", status_code=303)
         raise HTTPException(
             status_code=409,
             detail={"code": "ACCOUNT_BUSY", "message": str(exc)},
         ) from exc
 
-    is_html = "text/html" in request.headers.get("Accept", "") or "form" in request.headers.get(
-        "Content-Type", ""
-    )
-    if is_html:
+    if _wants_html(request):
         return RedirectResponse(url="/", status_code=303)
     return {"status": "success", "message": "Google account deleted successfully"}
 
@@ -361,19 +350,13 @@ def disconnect_google(
     try:
         google_service.disconnect(user_id=current_user.id)
     except GoogleOAuthError as exc:
-        is_html = "text/html" in request.headers.get("Accept", "") or "form" in request.headers.get(
-            "Content-Type", ""
-        )
-        if is_html:
+        if _wants_html(request):
             return RedirectResponse(url="/?error=disconnect_blocked", status_code=303)
         raise HTTPException(
             status_code=409,
             detail={"code": "ACCOUNT_BUSY", "message": str(exc)},
         ) from exc
 
-    is_html = "text/html" in request.headers.get("Accept", "") or "form" in request.headers.get(
-        "Content-Type", ""
-    )
-    if is_html:
+    if _wants_html(request):
         return RedirectResponse(url="/", status_code=303)
     return {"status": "success", "message": "Google account disconnected successfully"}
