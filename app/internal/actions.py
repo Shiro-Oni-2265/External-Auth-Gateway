@@ -153,6 +153,8 @@ def execute_user_action(
                 return {"status": "IN_PROGRESS", "message": "Thao tác đang được thực thi bởi một tiến trình khác."}
             if op.status == "unknown_result":
                 return {"status": "UNKNOWN_RESULT", "message": "Thao tác trước đó chưa rõ kết quả do quá hạn chờ, không thể tự động thực hiện lại."}
+            if op.status == 'manual_closed_unknown':
+                return {'status': 'MANUAL_CLOSED_UNKNOWN', 'message': 'Operation đã đóng theo quyết định thủ công; không dùng lại operation_id này.'}
             if op.status == "failed":
                 return {"status": "SERVICE_ERROR", "message": op.error_message or "Thao tác trước đó đã thất bại."}
 
@@ -195,6 +197,8 @@ def execute_user_action(
                     return {"status": "IN_PROGRESS", "message": "Thao tác đang được thực thi bởi một tiến trình khác."}
                 if op.status == "unknown_result":
                     return {"status": "UNKNOWN_RESULT", "message": "Thao tác trước đó chưa rõ kết quả do quá hạn chờ, không thể tự động thực hiện lại."}
+                if op.status == 'manual_closed_unknown':
+                    return {'status': 'MANUAL_CLOSED_UNKNOWN', 'message': 'Operation đã đóng theo quyết định thủ công; không dùng lại operation_id này.'}
                 if op.status == "failed":
                     return {"status": "SERVICE_ERROR", "message": op.error_message or "Thao tác trước đó đã thất bại."}
 

@@ -1,4 +1,4 @@
-"""Native Studio approval of sending a quotation, never sale-order confirmation.
+"""Native Studio approval state for versioned quotation PDF decisions.
 
 Contracts verified against this tenant's web_studio approval service (Odoo 19).
 Discovery is read-only. check_approval and set_approval are write operations and
@@ -8,8 +8,7 @@ from datetime import date
 
 from app.odoo.client import OdooAccessError, OdooError
 
-# User chose to keep native Odoo rules unchanged. Reuse the existing internal
-# decision protecting confirmation as an additional Gateway-only send gate.
+# Reuse the tenant's Studio rule on the standard sale confirmation action.
 APPROVAL_METHOD = 'action_confirm'
 
 

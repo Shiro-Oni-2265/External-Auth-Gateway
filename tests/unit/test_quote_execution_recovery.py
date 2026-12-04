@@ -12,6 +12,154 @@ from app.models import ActionOperation, Base, TelegramConnection, User
 from app.quotations import execution
 from app.quotations.pdf_review import QuotationPdfToken
 from app.quotations.pdf import render_quotation_pdf
+from app.odoo.client import OdooNetworkError
+from app.quotations.service import QuotationService
+from app.quotations.manual_resolution import close_unknown_operation
+
+
+def test_quote_worker_request_supports_current_odoo_client_contract(monkeypatch):
+    from app.internal import dependencies
+
+    sf = sessionmaker(bind=create_engine('sqlite://'))
+    worker = execution.QuoteExecutionWorker(SimpleNamespace(TELEGRAM_BOT_TOKEN=''), sf)
+    client = Mock()
+    constructor = Mock(return_value=client)
+    monkeypatch.setattr(dependencies, 'OdooClient', constructor)
+    user = SimpleNamespace(tenant='https://odoo.invalid', database='fixture')
+
+    first = dependencies._get_odoo_service(worker.request, user)
+    second = dependencies._get_odoo_service(worker.request, user)
+
+    assert first.client is client and second.client is client
+    constructor.assert_called_once_with(url='https://odoo.invalid', db='fixture')
+
+
+@pytest.mark.parametrize('phase,expected', [
+    ('precreate', 'failed'), ('create', 'unknown_result'), ('after_id', 'unknown_result'),
+])
+def test_quote_worker_records_rpc_boundary_without_replaying_write(monkeypatch, phase, expected):
+    sf = sessionmaker(bind=create_engine('sqlite://'))
+    Base.metadata.create_all(sf.kw['bind'])
+    with sf() as db:
+        db.add(User(id=1, tenant='tenant', database='db', odoo_uid=5, login='sale', name='Sale'))
+        db.add(execution.QuoteExecutionJob(operation_id='op-stage', user_id=1, tenant='tenant', database='db',
+            scope_json=json.dumps({'telegram_user_id': 7, 'chat_id': 7, 'telegram_binding_id': 'bound'}),
+            payload_json='{}', status='queued'))
+        db.add(ActionOperation(operation_id='op-stage', user_id=1, action='sales.quotation.create',
+            payload_hash='fixture', status='in_progress'))
+        db.commit()
+    monkeypatch.setattr(execution, 'authenticated_context', lambda *args: nullcontext(SimpleNamespace(
+        user=SimpleNamespace(tenant='tenant', database='db', odoo_uid=5),
+        service=SimpleNamespace(client=Mock()), secret='fixture')))
+    calls = []
+    def create(self, op_id, payload, on_created=None, on_create_started=None):
+        calls.append(op_id)
+        self.on_rpc_started('res.partner', 'search_read')
+        if phase != 'precreate':
+            on_create_started()
+            self.on_rpc_started('sale.order', 'create')
+        if phase == 'after_id':
+            on_created(130, 1)
+            self.on_rpc_started('sale.order', 'read')
+        raise OdooNetworkError('timed out')
+    monkeypatch.setattr(execution.QuotationService, 'create', create)
+    worker = execution.QuoteExecutionWorker(SimpleNamespace(TELEGRAM_BOT_TOKEN=''), sf)
+    worker.tick()
+    worker.tick()
+    assert calls == ['op-stage']
+    with sf() as db:
+        operation = db.query(ActionOperation).one()
+        assert operation.status == expected
+        assert ('RPC res.partner.search_read' if phase == 'precreate' else
+                'RPC sale.order.read' if phase == 'after_id' else 'RPC sale.order.create') in operation.error_message
+        assert db.query(execution.QuoteExecutionJob).one().status == expected
+        link = db.query(execution.QuotationRecordLink).one()
+        assert link.order_id == (130 if phase == 'after_id' else None)
+
+
+def test_quotation_rpc_records_model_and_method_without_arguments_or_secret():
+    client = Mock()
+    client.execute.return_value = 0
+    service = QuotationService(client, 29, 'private-credential')
+    observed = []
+    service.on_rpc_started = lambda model, method: observed.append((model, method))
+    assert service._rpc('sale.order', 'search_count', [[('id', '=', 0)]], 1) == 0
+    assert observed == [('sale.order', 'search_count')]
+    client.execute.assert_called_once()
+
+
+def test_heartbeat_keeps_long_running_claim_from_becoming_unknown():
+    sf = sessionmaker(bind=create_engine('sqlite://'))
+    Base.metadata.create_all(sf.kw['bind'])
+    with sf() as db:
+        db.add(execution.QuoteExecutionJob(operation_id='op-long', user_id=1,
+            tenant='tenant', database='db', scope_json='{}', payload_json='{}',
+            status='executing', started_at=execution.time.time() - 301))
+        db.add(ActionOperation(operation_id='op-long', user_id=1,
+            action='sales.quotation.create', payload_hash='fixture', status='in_progress'))
+        db.commit()
+    class Stop:
+        calls = 0
+        def wait(self, seconds):
+            self.calls += 1
+            return self.calls > 1
+    worker = execution.QuoteExecutionWorker(SimpleNamespace(TELEGRAM_BOT_TOKEN=''), sf)
+    worker._heartbeat(1, 'op-long', Stop())
+    worker.tick()
+    worker.tick()
+    with sf() as db:
+        assert db.query(execution.QuoteExecutionJob).one().status == 'executing'
+        assert db.query(ActionOperation).one().status == 'in_progress'
+
+
+def test_manual_unknown_closure_is_audited_and_never_replays_create(monkeypatch):
+    sf = sessionmaker(bind=create_engine('sqlite://'))
+    Base.metadata.create_all(sf.kw['bind'])
+    with sf() as db:
+        db.add(ActionOperation(operation_id='op_' + 'a' * 24, user_id=1,
+            action='sales.quotation.create', payload_hash='fixture', status='unknown_result',
+            error_message='Network error during Odoo call: timed out'))
+        db.add(execution.QuoteExecutionJob(operation_id='op_' + 'a' * 24, user_id=1,
+            tenant='tenant', database='db', scope_json='{}', payload_json='{}',
+            status='unknown_result', notified='delivered'))
+        db.add(execution.QuotationRecordLink(operation_id='op_' + 'a' * 24,
+            user_id=1, tenant='tenant', database='db'))
+        db.commit()
+    audit = close_unknown_operation(sf, user_id=1, operation_id='op_' + 'a' * 24,
+        actor='sale owner', reason='Checked all company orders and accepts duplicate risk.',
+        accept_duplicate_risk=True)
+    assert audit['odoo_result'] == 'unverified'
+    assert audit['previous_error'] == 'Network error during Odoo call: timed out'
+    with sf() as db:
+        op = db.query(ActionOperation).one()
+        assert op.status == 'manual_closed_unknown'
+        assert json.loads(op.result_json)['manual_resolution']['actor'] == 'sale owner'
+        assert db.query(execution.QuoteExecutionJob).one().status == 'manual_closed_unknown'
+    create = Mock(side_effect=AssertionError('must not create'))
+    monkeypatch.setattr(execution.QuotationService, 'create', create)
+    execution.QuoteExecutionWorker(SimpleNamespace(TELEGRAM_BOT_TOKEN=''), sf).tick()
+    create.assert_not_called()
+    with pytest.raises(ValueError):
+        close_unknown_operation(sf, user_id=1, operation_id='op_' + 'a' * 24,
+            actor='sale owner', reason='Checked all company orders and accepts duplicate risk.',
+            accept_duplicate_risk=True)
+
+
+def test_manual_unknown_closure_refuses_a_tracked_odoo_order():
+    sf = sessionmaker(bind=create_engine('sqlite://'))
+    Base.metadata.create_all(sf.kw['bind'])
+    with sf() as db:
+        db.add(ActionOperation(operation_id='op_' + 'b' * 24, user_id=1,
+            action='sales.quotation.create', payload_hash='fixture', status='unknown_result'))
+        db.add(execution.QuoteExecutionJob(operation_id='op_' + 'b' * 24, user_id=1,
+            tenant='tenant', database='db', scope_json='{}', payload_json='{}', status='unknown_result'))
+        db.add(execution.QuotationRecordLink(operation_id='op_' + 'b' * 24,
+            user_id=1, tenant='tenant', database='db', order_id=99, company_id=1))
+        db.commit()
+    with pytest.raises(ValueError):
+        close_unknown_operation(sf, user_id=1, operation_id='op_' + 'b' * 24,
+            actor='sale owner', reason='Checked all company orders and accepts duplicate risk.',
+            accept_duplicate_risk=True)
 
 
 @pytest.mark.parametrize('details', [{}, {'missing_fields': ['partner_invoice_id', 'partner_shipping_id']}])

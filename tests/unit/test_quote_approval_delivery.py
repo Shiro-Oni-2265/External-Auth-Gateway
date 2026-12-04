@@ -67,15 +67,22 @@ def environment(monkeypatch, linked):
         return deepcopy(state)
 
     adapter.request.side_effect = request_approval
+    notes = []
     def odoo_call(model, method, args, **kwargs):
         if (model, method) == ('res.users', 'search_read'):
             return [{'id': uid, 'name': f'Approver {uid}'} for uid in args[0][0][2]]
         if (model, method) == ('sale.order', 'message_post'):
-            return 501
+            notes.append({'id': 500 + len(notes) + 1, 'body': kwargs['body']})
+            return None
         if (model, method) == ('mail.message', 'search_read'):
-            return [{'id': 501}]
+            return deepcopy(notes)
         if (model, method) == ('studio.approval.request', 'unlink'):
             state['requests'] = []
+            return True
+        if (model, method) == ('sale.order', 'check_access_rights'):
+            return True
+        if (model, method) == ('sale.order', 'action_confirm'):
+            result['state'] = 'sale'
             return True
         raise AssertionError(f'Unexpected Odoo call: {model}.{method}')
     adapter.call.side_effect = odoo_call
@@ -238,6 +245,17 @@ def test_decision_notifies_exact_creator_and_records_feedback(monkeypatch, feedb
     else:
         assert outcome['status'] == ('approved_pending' if odoo_status == 'pending' else 'approved')
         adapter.decide.assert_called_once_with(97, 14, True)
+        if odoo_status == 'approved':
+            assert 'chuyển thành đơn bán hàng' in outcome['message']
+            assert any(c.args[0:2] == ('sale.order', 'action_confirm') for c in adapter.call.call_args_list)
+            repeated = pdf_review.decide_approval_pdf(request, approver_ctx, 111, approver_scope,
+                                                       token=approval_token)
+            assert repeated['status'] == 'approved'
+            assert sum(c.args[0:2] == ('sale.order', 'action_confirm')
+                       for c in adapter.call.call_args_list) == 1
+            adapter.decide.assert_called_once()
+        else:
+            assert not any(c.args[0:2] == ('sale.order', 'action_confirm') for c in adapter.call.call_args_list)
         notify = request.app.state.notify
         assert notify.call_args.args[0] == 7
         assert 'S00097' in notify.call_args.args[1]
@@ -265,7 +283,8 @@ def test_feedback_does_not_claim_recorded_when_odoo_has_not_confirmed(monkeypatc
                 raise OdooError('Odoo unavailable')
             return 501
         if (model, method) == ('mail.message', 'search_read'):
-            return [] if failed_step == 'note_readback' else [{'id': 501}]
+            return [] if failed_step == 'note_readback' else [
+                {'id': 501, 'body': '<p><b>Góp ý duyệt từ Approver 11:</b> Xin sửa số lượng</p>'}]
         if (model, method) == ('studio.approval.request', 'unlink'):
             return False if failed_step == 'request_unlink' else True
         raise AssertionError(f'Unexpected Odoo call: {model}.{method}')
@@ -278,10 +297,113 @@ def test_feedback_does_not_claim_recorded_when_odoo_has_not_confirmed(monkeypatc
     )
     approver_scope = TelegramScope(telegram_user_id=111, chat_id=111,
                                    telegram_binding_id='bind-11')
-    with pytest.raises(OdooError):
-        pdf_review.decide_approval_pdf(request, approver_ctx, 111, approver_scope,
-                                       token=approval_token, feedback='Xin sửa số lượng')
+    if failed_step == 'message_post':
+        with pytest.raises(OdooError):
+            pdf_review.decide_approval_pdf(request, approver_ctx, 111, approver_scope,
+                                           token=approval_token, feedback='Xin sửa số lượng')
+    else:
+        outcome = pdf_review.decide_approval_pdf(request, approver_ctx, 111, approver_scope,
+                                                 token=approval_token, feedback='Xin sửa số lượng')
+        assert outcome['status'] == 'in_progress'
     with sf() as db:
         assert db.get(QuotationPdfToken, approval_token).active == 1
     assert send.call_count == 1
     request.app.state.notify.assert_not_called()
+
+
+@pytest.mark.parametrize('note_persisted', [False, True])
+def test_feedback_post_timeout_reconciles_without_second_note(monkeypatch, note_persisted):
+    sf, request, body, adapter, send = environment(monkeypatch, linked=[11])
+    assert routes.approval_submit(1, body, request)['status'] == 'sent'
+    adapter.state['rules'][0]['can_validate'] = True
+    with sf() as db:
+        approval_token = db.query(QuotationPdfToken).filter_by(role='approver').one().token
+    monkeypatch.setattr('app.business.quotation_approval.require_review', lambda *args: None)
+    notes = []
+    posts = []
+
+    def timed_out_call(model, method, args, **kwargs):
+        if (model, method) == ('sale.order', 'message_post'):
+            posts.append(kwargs['body'])
+            if note_persisted:
+                notes.append({'id': 501, 'body': kwargs['body']})
+            raise OdooError('timeout after request dispatch')
+        if (model, method) == ('mail.message', 'search_read'):
+            return deepcopy(notes)
+        if (model, method) == ('studio.approval.request', 'unlink'):
+            adapter.state['requests'] = []
+            return True
+        raise AssertionError(f'Unexpected Odoo call: {model}.{method}')
+
+    adapter.call.side_effect = timed_out_call
+    ctx = SimpleNamespace(user=SimpleNamespace(id=111, tenant='tenant', database='db',
+        odoo_uid=11, name='Approver 11'), service=SimpleNamespace(client=Mock()), secret='fixture')
+    scope = TelegramScope(telegram_user_id=111, chat_id=111,
+        telegram_binding_id='bind-11')
+    with pytest.raises(OdooError):
+        pdf_review.decide_approval_pdf(request, ctx, 111, scope,
+            token=approval_token, feedback='Xin sửa số lượng')
+    outcome = pdf_review.decide_approval_pdf(request, ctx, 111, scope,
+        token=approval_token, feedback='Xin sửa số lượng')
+    assert outcome['status'] == ('recorded' if note_persisted else 'in_progress')
+    assert len(posts) == 1
+    assert send.call_count == (2 if note_persisted else 1)
+
+
+@pytest.mark.parametrize('failure', ['access', 'timeout_after_write', 'timeout_before_write'])
+def test_final_approval_confirmation_reconciles_same_order(monkeypatch, failure):
+    from app.odoo.client import OdooAccessError, OdooNetworkError
+    sf, request, body, adapter, send = environment(monkeypatch, linked=[11])
+    assert routes.approval_submit(1, body, request)['status'] == 'sent'
+    adapter.state['rules'][0]['can_validate'] = True
+    with sf() as db:
+        token = db.query(QuotationPdfToken).filter_by(role='approver').one().token
+    monkeypatch.setattr('app.business.quotation_approval.require_review', lambda *args: None)
+    def decide(order_id, rule_id, approved):
+        adapter.state['status'] = 'approved'
+        adapter.state['entries'] = [{'id': 801, 'rule_id': [14, 'Approval'], 'approved': True}]
+        return deepcopy(adapter.state)
+    adapter.decide.side_effect = decide
+    result = {'id': 97, 'name': 'S00097', 'state': 'draft',
+              'company_id': [3, 'Company'], 'write_date': '2026-11-16 12:00:00'}
+    monkeypatch.setattr(pdf_review, '_read_order_for_token', lambda *args: deepcopy(result))
+    calls = []
+    def call(model, method, args, **kwargs):
+        if (model, method) == ('sale.order', 'check_access_rights'):
+            return failure != 'access'
+        if (model, method) == ('sale.order', 'action_confirm'):
+            calls.append(args)
+            if failure == 'timeout_after_write':
+                result['state'] = 'sale'
+                raise OdooNetworkError('timeout')
+            if failure == 'timeout_before_write' and len(calls) == 1:
+                raise OdooNetworkError('timeout')
+            result['state'] = 'sale'
+            return True
+        raise AssertionError((model, method))
+    adapter.call.side_effect = call
+    ctx = SimpleNamespace(user=SimpleNamespace(id=111, tenant='tenant', database='db',
+        odoo_uid=11, name='Approver 11'), service=SimpleNamespace(client=Mock()), secret='fixture')
+    scope = TelegramScope(telegram_user_id=111, chat_id=111,
+        telegram_binding_id='bind-11')
+    first = pdf_review.decide_approval_pdf(request, ctx, 111, scope, token=token)
+    if failure == 'access':
+        assert first['status'] == 'confirm_error' and not calls
+        result['write_date'] = '2026-11-16 12:01:00'
+        assert pdf_review.decide_approval_pdf(request, ctx, 111, scope, token=token)['status'] == 'stale'
+        assert not calls
+    elif failure == 'timeout_before_write':
+        assert first['status'] == 'confirm_unknown' and result['state'] == 'draft'
+        assert pdf_review.decide_approval_pdf(request, ctx, 111, scope, token=token)['status'] == 'confirm_unknown'
+        assert len(calls) == 1
+        with sf() as db:
+            db.query(pdf_review.QuoteApprovalDelivery).filter_by(token='qac_' + token).update(
+                {'created_at': time.time() - 31})
+            db.commit()
+        assert pdf_review.decide_approval_pdf(request, ctx, 111, scope, token=token)['status'] == 'approved'
+        assert len(calls) == 2
+    else:
+        assert first['status'] == 'approved' and result['state'] == 'sale'
+        assert pdf_review.decide_approval_pdf(request, ctx, 111, scope, token=token)['status'] == 'approved'
+        assert len(calls) == 1
+    adapter.decide.assert_called_once()
