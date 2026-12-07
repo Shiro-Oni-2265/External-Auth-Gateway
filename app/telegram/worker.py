@@ -480,8 +480,28 @@ class TelegramAIWorker:
             db.commit()
             changed = res.rowcount == 1
         if changed:
-            self._close_progress(update_db_id, 'Không thể gửi kết quả Telegram. Yêu cầu có thể đã được xử lý; hãy kiểm tra trạng thái trước khi thử lại.')
+            notice = self._delivery_failure_notice(update_db_id)
+            try:
+                self._close_progress(update_db_id, notice)
+            except TelegramDeliveryUnknownError:
+                _logger.warning('Could not confirm Telegram failure notice for update %s', update_db_id)
         return changed
+
+    def _delivery_failure_notice(self, update_db_id: int, uncertain: bool = False) -> str:
+        with self.session_factory() as db:
+            row = db.query(TelegramUpdate.delivery_chunks).filter_by(id=update_db_id).first()
+        try:
+            chunks = json.loads(row[0]) if row and row[0] else []
+        except (TypeError, ValueError):
+            chunks = []
+        if any(isinstance(chunk, dict) and chunk.get('type') == 'inline' for chunk in chunks):
+            if uncertain:
+                return ('Thông tin đã được lưu vào nháp báo giá. Kết quả gửi menu Telegram chưa rõ; '
+                        'hãy kiểm tra chat trước khi thử lại. Chưa tạo báo giá trên Odoo.')
+            return ('Thông tin đã được lưu vào nháp báo giá, nhưng chưa hiển thị được menu Telegram. '
+                    'Chưa tạo báo giá trên Odoo. Nhắn “xem lại menu tùy chọn” để tiếp tục nháp này.')
+        return ('Không thể gửi kết quả Telegram. Yêu cầu có thể đã được xử lý; '
+                'hãy kiểm tra trạng thái trước khi thử lại.')
 
     def _mark_delivered(self, update_db_id: int, claim_token: str) -> bool:
         now = datetime.now(UTC)
@@ -982,7 +1002,7 @@ class TelegramAIWorker:
             chunk = all_chunks[idx]
 
             artifact = None
-            if isinstance(chunk, dict) and chunk.get("type") not in ("confirmation", "options"):
+            if isinstance(chunk, dict) and chunk.get("type") not in ("confirmation", "options", "inline"):
                 try:
                     if chunk.get("type") != "document" or not expected_binding_id:
                         raise ValueError("Invalid document delivery chunk")
@@ -1059,15 +1079,18 @@ class TelegramAIWorker:
                     status="failed",
                     error_desc=f"Delivery unknown on chunk {idx + 1}: {e}",
                 )
-                self._close_progress(update_db_id, 'Kết quả gửi Telegram chưa rõ. Vui lòng kiểm tra tin nhắn; hệ thống không tự gửi lại.')
+                try:
+                    self._close_progress(update_db_id, self._delivery_failure_notice(update_db_id, uncertain=True))
+                except TelegramDeliveryUnknownError:
+                    _logger.warning('Could not confirm Telegram uncertainty notice for update %s', update_db_id)
                 # Stop immediately; DO NOT retry automatically
                 return True
             except Exception as e:
                 _logger.error("Telegram API error delivering chunk %s: %s", idx + 1, e)
-                self._mark_failed(
+                self._mark_delivery_failed(
                     update_db_id,
+                    claim_token,
                     f"Telegram API error: {e}",
-                    claim_token=claim_token,
                 )
                 return True
 

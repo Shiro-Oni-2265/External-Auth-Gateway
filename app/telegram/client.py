@@ -337,11 +337,21 @@ class TelegramClient:
                 for opt in option_buttons[:4] if opt]}
         try:
             resp = httpx.post(url, json=payload, timeout=5.0)
+        except httpx.TransportError as exc:
+            raise TelegramDeliveryUnknownError("Telegram editMessageText result is unknown") from exc
+        try:
             data = resp.json()
-            return bool(data.get("ok") or data.get('description') == 'Bad Request: message is not modified')
-        except Exception as e:
-            _logger.debug("Failed to editMessageText %s/%s: %s", chat_id, message_id, e)
-            return False
+        except ValueError as exc:
+            raise TelegramDeliveryUnknownError("Telegram editMessageText returned unreadable JSON") from exc
+        if not isinstance(data, dict):
+            raise TelegramDeliveryUnknownError("Telegram editMessageText returned invalid JSON")
+        if data.get("ok") or data.get('description') == 'Bad Request: message is not modified':
+            return True
+        if resp.status_code >= 500:
+            raise TelegramDeliveryUnknownError(f"Telegram editMessageText HTTP {resp.status_code} result is unknown")
+        _logger.warning("Telegram editMessageText rejected: HTTP %s, %s",
+                        resp.status_code, str(data.get('description') or 'unknown error')[:160])
+        return False
 
     def delete_message(
         self,

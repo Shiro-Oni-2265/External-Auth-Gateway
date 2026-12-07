@@ -4,11 +4,13 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.models import Base, TelegramConnection, TelegramUpdate, User
-from app.telegram.client import TelegramClient, agent_delivery_chunks, normalize_agent_response
+from app.telegram.client import (TelegramClient, TelegramDeliveryUnknownError,
+                                 TelegramError, agent_delivery_chunks, normalize_agent_response)
 from app.telegram.service import TelegramService
 from app.telegram.worker import TelegramAIWorker
 
@@ -95,6 +97,128 @@ def test_optional_callback_acknowledges_before_queue_and_stays_private():
     assert service.ingest_update(wrong)['status'] == 'ignored'
     with sf() as db:
         assert db.query(TelegramUpdate).filter_by(update_id=503).count() == 0
+
+
+def _optional_response():
+    return {'messages': ['Đã đủ dữ kiện. Chọn các mục tùy chọn.'],
+            'inline_buttons': {'0': [[{'text': 'Bỏ qua', 'callback_data': 'qskip:' + 'a' * 24}]]}}
+
+
+def test_optional_menu_inline_chunk_edits_wait_without_artifact_lookup(monkeypatch):
+    sf, telegram, service, worker = setup_queue()
+    service.ingest_update({'update_id': 507, 'message': {'chat': {'id': 101, 'type': 'private'},
+        'from': {'id': 101, 'is_bot': False}, 'text': 'thông tin báo giá'}})
+
+    class Response:
+        status_code = 200
+        def json(self):
+            return {**_optional_response(), 'request_id': 'tg-507'}
+
+    monkeypatch.setattr('app.telegram.worker.httpx.post', lambda *_args, **_kwargs: Response())
+    assert worker.process_pending_once() == 1
+    assert [event[0] for event in telegram.events] == ['send', 'edit']
+    assert telegram.events[1][4]['inline_keyboard'][0][0]['callback_data'] == 'qskip:' + 'a' * 24
+    with sf() as db:
+        row = db.query(TelegramUpdate).filter_by(update_id=507).one()
+        assert row.status == 'processed' and row.delivery_status == 'delivered'
+
+
+def test_known_inline_edit_rejection_sends_new_menu_without_reprocessing(monkeypatch):
+    sf, telegram, service, worker = setup_queue()
+    service.ingest_update({'update_id': 508, 'message': {'chat': {'id': 101, 'type': 'private'},
+        'from': {'id': 101, 'is_bot': False}, 'text': 'thông tin báo giá'}})
+
+    class Response:
+        status_code = 200
+        def json(self):
+            return {**_optional_response(), 'request_id': 'tg-508'}
+
+    edits = [False, True]
+    def edit(chat_id, message_id, text, **kwargs):
+        telegram.events.append(('edit', chat_id, message_id, text, kwargs))
+        return edits.pop(0)
+    telegram.edit_message_text = edit
+    monkeypatch.setattr('app.telegram.worker.httpx.post', lambda *_args, **_kwargs: Response())
+    assert worker.process_pending_once() == 1
+    assert [event[0] for event in telegram.events] == ['send', 'edit', 'send', 'edit']
+    assert telegram.events[2][3]['inline_keyboard'][0][0]['text'] == 'Bỏ qua'
+    assert worker.process_pending_once() == 0
+
+
+def test_unknown_inline_edit_result_never_sends_second_menu(monkeypatch):
+    sf, telegram, service, worker = setup_queue()
+    service.ingest_update({'update_id': 509, 'message': {'chat': {'id': 101, 'type': 'private'},
+        'from': {'id': 101, 'is_bot': False}, 'text': 'thông tin báo giá'}})
+
+    class Response:
+        status_code = 200
+        def json(self):
+            return {**_optional_response(), 'request_id': 'tg-509'}
+
+    def unknown_edit(*_args, **_kwargs):
+        raise TelegramDeliveryUnknownError('mock edit timeout')
+    telegram.edit_message_text = unknown_edit
+    monkeypatch.setattr('app.telegram.worker.httpx.post', lambda *_args, **_kwargs: Response())
+    assert worker.process_pending_once() == 1
+    assert len([event for event in telegram.events if event[0] == 'send']) == 1
+    with sf() as db:
+        row = db.query(TelegramUpdate).filter_by(update_id=509).one()
+        assert row.status == 'failed' and row.delivery_status == 'delivery_unknown'
+    assert worker.process_pending_once() == 0
+
+
+def test_known_inline_send_failure_says_draft_saved_and_no_odoo_quote(monkeypatch):
+    sf, telegram, service, worker = setup_queue()
+    service.ingest_update({'update_id': 510, 'message': {'chat': {'id': 101, 'type': 'private'},
+        'from': {'id': 101, 'is_bot': False}, 'text': 'thông tin báo giá'}})
+
+    class Response:
+        status_code = 200
+        def json(self):
+            return {**_optional_response(), 'request_id': 'tg-510'}
+
+    sends = 0
+    def send(chat_id, text, **kwargs):
+        nonlocal sends
+        sends += 1
+        if sends == 2:
+            raise TelegramError('HTTP 400 rejected')
+        return FakeTelegram.send_message(telegram, chat_id, text, **kwargs)
+    edits = 0
+    def edit(chat_id, message_id, text, **kwargs):
+        nonlocal edits
+        edits += 1
+        telegram.events.append(('edit', chat_id, message_id, text, kwargs))
+        return edits != 1
+    telegram.send_message = send
+    telegram.edit_message_text = edit
+    monkeypatch.setattr('app.telegram.worker.httpx.post', lambda *_args, **_kwargs: Response())
+    assert worker.process_pending_once() == 1
+    assert 'Chưa tạo báo giá trên Odoo' in telegram.events[-1][3]
+    with sf() as db:
+        row = db.query(TelegramUpdate).filter_by(update_id=510).one()
+        assert row.status == 'failed' and row.delivery_status == 'failed'
+
+
+def test_inline_edit_http_rejection_is_known_but_timeout_is_unknown(monkeypatch):
+    payloads = []
+    class Rejected:
+        status_code = 400
+        def json(self):
+            return {'ok': False, 'error_code': 400, 'description': 'Bad Request: message to edit not found'}
+    def reject(_url, json, **_kwargs):
+        payloads.append(json)
+        return Rejected()
+    client = TelegramClient('mock-token')
+    button = [[{'text': 'Bỏ qua', 'callback_data': 'qskip:' + 'a' * 24}]]
+    monkeypatch.setattr('app.telegram.client.httpx.post', reject)
+    assert client.edit_message_text(101, 901, 'Menu', inline_keyboard=button) is False
+    assert payloads[0]['reply_markup']['inline_keyboard'] == button
+    def timeout(*_args, **_kwargs):
+        raise httpx.ReadTimeout('mock timeout')
+    monkeypatch.setattr('app.telegram.client.httpx.post', timeout)
+    with pytest.raises(TelegramDeliveryUnknownError):
+        client.edit_message_text(101, 901, 'Menu', inline_keyboard=button)
 
 
 def test_confirmation_labels_and_optional_button_preserve_callback_contract():
