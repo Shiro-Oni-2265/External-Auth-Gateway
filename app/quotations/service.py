@@ -285,8 +285,8 @@ class QuotationService:
         """Read Odoo's company/user defaults without creating a sale order.
 
         Only return defaults that can also be validated and sent explicitly in
-        the eventual create payload. Partner dependent defaults are deliberately
-        left to Odoo because default_get has no partner context.
+        the eventual create payload. Read safe company and user defaults when
+        default_get omits them.
         """
         company_id, _ = self._companies(company_id)
         sale = self.salesperson(selected_user_id, company_id)
