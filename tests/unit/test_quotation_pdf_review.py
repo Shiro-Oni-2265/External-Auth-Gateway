@@ -98,6 +98,7 @@ class FakeOdooClient:
                     "write_date": {"type": "datetime", "string": "Cập nhật", "readonly": True},
                     "company_id": {"type": "many2one", "relation": "res.company", "string": "Công ty"},
                     "partner_id": {"type": "many2one", "relation": "res.partner", "string": "Khách hàng"},
+                    "user_id": {"type": "many2one", "relation": "res.users", "string": "Nhân viên sales"},
                     "pricelist_id": {"type": "many2one", "relation": "product.pricelist", "string": "Bảng giá"},
                     "currency_id": {"type": "many2one", "relation": "res.currency", "string": "Tiền tệ"},
                     "payment_term_id": {"type": "many2one", "relation": "account.payment.term", "string": "Điều khoản"},
@@ -141,6 +142,9 @@ class FakeOdooClient:
             return {}
         if model == "sale.order" and method in ("search_read", "read"):
             return [deepcopy(self.order)]
+        if model == "res.users" and method == "search_read":
+            return [{"id": 10, "name": "Nhân viên Sale", "display_name": "Nhân viên Sale",
+                     "company_ids": [2], "active": True, "share": False}]
         if model == "sale.order.line" and method in ("read", "search_read"):
             return [deepcopy(self.lines[31])]
         if model == "sale.order.line" and method == "write":
@@ -454,11 +458,13 @@ def test_pdf_lifecycle_edit_submit_feedback_and_grant(monkeypatch):
     assert len(first_token) == 24
 
     # 2. Open & edit quantity on same sale.order; old token becomes stale
+    odoo.order['user_id'] = [27, 'Giang']
     opened = pdf_review.open_sale_pdf(request, sale_ctx, 1, sale_scope, first_token)
     assert opened["status"] == "OK" and opened["order_id"] == 97
     edited = pdf_review.edit_sale_pdf(request, sale_ctx, 1, sale_scope, token=first_token, line_id=31, quantity=5)
     assert edited == {"status": "sent", "order_id": 97, "name": "S00097"}
     assert odoo.lines[31]["product_uom_qty"] == 5.0
+    assert odoo.order['user_id'] == [27, 'Giang']
     assert pdf_review.open_sale_pdf(request, sale_ctx, 1, sale_scope, first_token)["status"] == "stale"
 
     second_token = sent_docs[-1][2]["inline_keyboard"][0][0]["callback_data"].split(":")[1]

@@ -167,6 +167,8 @@ class QuotationService:
         domain = []
         if model == 'res.users':
             domain.append(('company_ids', 'in', [company_id]))
+            if 'share' in schema:
+                domain.append(('share', '=', False))
         elif 'company_id' in schema:
             domain += ['|', ('company_id', '=', False), ('company_id', '=', company_id)]
         if 'active' in schema:
@@ -252,6 +254,22 @@ class QuotationService:
         if 'incoterm_location' in result and not (supplied.get('incoterm') or (existing or {}).get('incoterm')):
             raise QuotationValidationError('Địa điểm Incoterm cần chọn Incoterm trước.')
         return result
+
+    def salesperson(self, selected_user_id: int | None = None, company_id: int | None = None) -> dict:
+        """Resolve a sale user under the authenticated Odoo identity and company."""
+        company_id, _ = self._companies(company_id)
+        odoo_uid = _id(self.uid, 'Odoo user ID của người tạo')
+        target = _id(selected_user_id, 'Nhân viên sales') if selected_user_id is not None else odoo_uid
+        spec = self.optional_spec('user_id', company_id)
+        if not spec['available']:
+            raise QuotationValidationError(spec['message'])
+        try:
+            row = self._optional_record('res.users', target, company_id)
+        except OdooAccessError as exc:
+            label = 'Nhân viên sales đã chọn' if selected_user_id is not None else 'Tài khoản Odoo của người tạo'
+            raise OdooAccessError(f'{label} không hợp lệ hoặc không thuộc công ty được phép; hãy kiểm tra/chọn lại.') from exc
+        return {'id': row['id'], 'name': row.get('display_name') or row.get('name') or str(row['id']),
+                'source': 'selected' if selected_user_id is not None else 'creator'}
 
     def metadata(self, company_id: int | None = None) -> dict:
         company_id, allowed = self._companies(company_id)
@@ -588,7 +606,14 @@ class QuotationService:
         if not isinstance(custom_input, dict):
             raise QuotationValidationError("custom_fields phải là một object.")
         values.update(self._custom('sale.order', custom_input, company_id))
-        values.update(self.optional_values(payload.get('optional_fields', {}), company_id, payload))
+        optional = payload.get('optional_fields', {})
+        if not isinstance(optional, dict):
+            raise QuotationValidationError('optional_fields phải là một object.')
+        optional = dict(optional)
+        selected_sale = _id(optional['user_id'], 'Nhân viên sales') if 'user_id' in optional else None
+        sale = self.salesperson(selected_sale, company_id)
+        optional['user_id'] = sale['id']
+        values.update(self.optional_values(optional, company_id, payload))
         if not raw_lines:
             missing.append("lines")
         commands, preview_lines, normalized_lines = [], [], []
@@ -681,13 +706,13 @@ class QuotationService:
                     and name not in ('partner_invoice_id', 'partner_shipping_id', 'currency_id')):
                 missing.append(f"custom_fields.{name}" if name.startswith("x_") else name)
         values["order_line"] = commands
-        normalized = dict(payload, company_id=company_id)
+        normalized = dict(payload, company_id=company_id, optional_fields=optional)
         # Preserve blanks; only technical context and explicitly requested data are frozen.
         normalized.update({k: v for k, v in values.items() if k in BASE_ORDER_FIELDS and (v is not False or k in payload.get('optional_fields', {}))})
         normalized['custom_fields'] = dict(custom_input)
         if len(normalized_lines) == len(raw_lines):
             normalized["lines"] = normalized_lines
-        fields = self.preview_fields(payload, values, company_id, meta)
+        fields = self.preview_fields(normalized, values, company_id, meta)
         return {"status": "needs_information" if missing else "ready", "payload": normalized,
                 "missing_fields": list(dict.fromkeys(missing)), "values": values, "metadata": meta,
                 "preview": {"fields": fields, "customer": partner.get("display_name") if partner else None,
@@ -817,6 +842,8 @@ class QuotationService:
             differences.append("company_id")
         if values.get('pricelist_id') and _m2o(result.get('pricelist_id')) != values['pricelist_id']:
             differences.append('pricelist_id')
+        if _m2o(result.get('user_id')) != values['user_id']:
+            differences.append('user_id')
         for name, supplied in payload.get('optional_fields', {}).items():
             actual = result.get(name)
             if OPTIONAL_FIELDS[name][1] == 'many2one':

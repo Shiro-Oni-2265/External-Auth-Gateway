@@ -205,6 +205,22 @@ def optional_candidates(
             raise HTTPException(400, str(exc)) from exc
 
 
+@router.get('/salesperson')
+def salesperson(user_id: int, request: Request, selected_user_id: int | None = None,
+                company_id: int | None = None, binding: TelegramScope = Depends(query_scope)):
+    enabled(request)
+    with authenticated_context(request, user_id, binding) as ctx:
+        try:
+            return QuotationService(ctx.service.client, ctx.user.odoo_uid, ctx.secret).salesperson(
+                selected_user_id, company_id)
+        except OdooAccessError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except OdooNetworkError as exc:
+            raise HTTPException(503, 'Không thể kết nối Odoo.') from exc
+        except QuotationValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
 @router.post("/pdf-retry")
 def pdf_retry(user_id: int, body: PdfRetryRequest, request: Request):
     from app.quotations.pdf_review import retry_sale_pdf
