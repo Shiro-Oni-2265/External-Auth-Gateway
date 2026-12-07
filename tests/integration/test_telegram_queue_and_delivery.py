@@ -135,7 +135,7 @@ def test_worker_processes_pending_and_delivers(temp_db_path, fernet_key):
             processed_count = worker.process_pending_once()
             assert processed_count == 1
             mock_http.assert_called_once()
-            mock_tele.assert_called_once()
+            assert mock_tele.call_count == 2  # processing notice, then result
 
     with app.state.session_factory() as db:
         up = db.query(TelegramUpdate).filter_by(update_id=9002).first()
@@ -261,7 +261,7 @@ def test_worker_http_4xx_does_not_retry(temp_db_path, fernet_key):
     with patch("httpx.post", return_value=Mock400Resp()):
         with patch("app.telegram.client.TelegramClient.send_message") as mock_tele:
             worker.process_pending_once()
-            mock_tele.assert_called_once()
+            assert mock_tele.call_count == 2  # processing notice, then error
 
     with app.state.session_factory() as db:
         up = db.query(TelegramUpdate).filter_by(update_id=9004).first()
