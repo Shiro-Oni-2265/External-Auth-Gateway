@@ -259,10 +259,12 @@ def test_execution_outbox_persists_result_and_never_replays(payload, monkeypatch
     ctx = SimpleNamespace(user=SimpleNamespace(tenant='https://odoo.invalid', database='fixture', odoo_uid=1), service=SimpleNamespace(client=None), secret='fixture')
     calls = []
     class Fixture(QuotationFixture):
-        def create(self, op_id, data, on_created=None):
+        def create(self, op_id, data, on_created=None, on_create_started=None):
             calls.append(op_id)
             if fails:
                 raise QuotationValidationError('Invalid field: tax_id')
+            if on_create_started:
+                on_create_started()
             if on_created:
                 on_created(99, 1)
             return {'id': 99, 'name': 'S0099', 'state': 'draft', 'verification': 'matched'}

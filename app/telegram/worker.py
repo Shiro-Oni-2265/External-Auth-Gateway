@@ -335,7 +335,64 @@ class TelegramAIWorker:
                     {"id": update_db_id, "last_error": error_desc, "now": now},
                 )
             db.commit()
-            return res.rowcount == 1
+            changed = res.rowcount == 1
+        if changed:
+            if 'timeout' in error_desc.casefold() or 'network' in error_desc.casefold():
+                message = ('Yêu cầu chưa hoàn tất do kết nối hoặc quá thời gian chờ. '
+                           'Hãy kiểm tra trạng thái trước khi thử lại thao tác ghi.')
+            else:
+                message = ('Không thể xử lý yêu cầu. Vui lòng kiểm tra lại kết nối hoặc thử một yêu cầu mới; '
+                           'không tự gửi lại thao tác ghi.')
+            self._close_progress(update_db_id, message)
+        return changed
+
+    def _progress_target(self, update_db_id: int):
+        with self.session_factory() as db:
+            row = db.query(TelegramUpdate.payload).filter_by(id=update_db_id).first()
+        if not row:
+            return None
+        try:
+            payload = json.loads(row[0])
+            chat_id = (payload.get('message') or payload.get('edited_message') or {}).get('chat', {}).get('id')
+            message_id = payload.get('_progress_message_id')
+            if type(chat_id) is int and type(message_id) is int:
+                return chat_id, message_id
+        except (TypeError, ValueError, AttributeError):
+            pass
+        return None
+
+    def _close_progress(self, update_db_id: int, text: str, **kwargs) -> bool:
+        target = self._progress_target(update_db_id)
+        if not target:
+            return False
+        return bool(self.telegram_client.edit_message_text(*target, text, **kwargs))
+
+    def _start_progress(self, update_db_id: int, claim_token: str, chat_id: int) -> None:
+        """Reserve one acknowledgement before sending it; a replay never sends another."""
+        with self.session_factory() as db:
+            row = db.query(TelegramUpdate).filter_by(id=update_db_id, claim_token=claim_token).first()
+            if not row:
+                return
+            payload = json.loads(row.payload)
+            if payload.get('_progress_attempted'):
+                return
+            payload['_progress_attempted'] = True
+            row.payload = json.dumps(payload, ensure_ascii=False)
+            db.commit()
+        try:
+            sent = self.telegram_client.send_message(
+                chat_id, 'Đang xử lý yêu cầu, bạn vui lòng đợi trong giây lát…')
+            message_id = sent.get('message_id') if isinstance(sent, dict) else None
+            if type(message_id) is int:
+                with self.session_factory() as db:
+                    row = db.query(TelegramUpdate).filter_by(id=update_db_id, claim_token=claim_token).first()
+                    if row:
+                        payload = json.loads(row.payload)
+                        payload['_progress_message_id'] = message_id
+                        row.payload = json.dumps(payload, ensure_ascii=False)
+                        db.commit()
+        except Exception as exc:
+            _logger.warning('Could not acknowledge Telegram update %s: %s', update_db_id, type(exc).__name__)
 
     def _sweep_expired_sending(self) -> int:
         """Sweeps records with delivery_status='sending' whose lease has expired or is NULL.
@@ -343,6 +400,10 @@ class TelegramAIWorker:
         """
         now = datetime.now(UTC)
         with self.session_factory() as db:
+            expired_ids = [row[0] for row in db.query(TelegramUpdate.id).filter(
+                TelegramUpdate.delivery_status == 'sending',
+                (TelegramUpdate.lease_expires_at.is_(None)) |
+                (TelegramUpdate.lease_expires_at <= now)).all()]
             stmt = text("""
                 UPDATE telegram_updates
                 SET delivery_status = 'delivery_unknown',
@@ -360,7 +421,11 @@ class TelegramAIWorker:
                 _logger.warning(
                     "Swept %s expired 'sending' records to 'delivery_unknown'", res.rowcount
                 )
-            return res.rowcount
+            count = res.rowcount
+        for update_db_id in expired_ids:
+            self._close_progress(update_db_id,
+                'Kết quả gửi Telegram chưa rõ sau khi tác vụ gián đoạn. Hãy kiểm tra tin nhắn; hệ thống không tự gửi lại.')
+        return count
 
     def _verify_recipient(
         self, bound_user_id: int, telegram_user_id: int, chat_id: int,
@@ -413,7 +478,10 @@ class TelegramAIWorker:
                 },
             )
             db.commit()
-            return res.rowcount == 1
+            changed = res.rowcount == 1
+        if changed:
+            self._close_progress(update_db_id, 'Không thể gửi kết quả Telegram. Yêu cầu có thể đã được xử lý; hãy kiểm tra trạng thái trước khi thử lại.')
+        return changed
 
     def _mark_delivered(self, update_db_id: int, claim_token: str) -> bool:
         now = datetime.now(UTC)
@@ -648,6 +716,7 @@ class TelegramAIWorker:
                 return False
 
         # Allow the Agent to finish a PDF upload or a staged approval response.
+        self._start_progress(update_db_id, claim_token, chat_id)
         ai_url = f"{self.settings.AI_AGENT_BASE_URL.rstrip('/')}/internal/v1/telegram/turn"
         request_id = f"tg-{update_id}"
         reply_msg = message.get("reply_to_message") or {}
@@ -666,15 +735,12 @@ class TelegramAIWorker:
 
         t_ai_start = time.time()
         try:
-            from app.telegram.progress import TurnProgressTracker
-
             headers = {
                 "Authorization": f"Bearer {self.settings.GATEWAY_TO_AGENT_SECRET}",
                 "Content-Type": "application/json",
             }
-            with TurnProgressTracker(self.telegram_client, chat_id, text_content):
-                resp = httpx.post(ai_url, json=req_payload, headers=headers,
-                                  timeout=130.0)
+            resp = httpx.post(ai_url, json=req_payload, headers=headers,
+                              timeout=130.0)
             t_ai = time.time() - t_ai_start
             _logger.info("TIMING_AI: request_id=%s duration=%.3fs status=%s", request_id, t_ai, resp.status_code)
 
@@ -707,7 +773,8 @@ class TelegramAIWorker:
                     )
                     return True
 
-                if delivery["attachments"] or delivery["confirmation_buttons"]:
+                if (delivery["attachments"] or delivery["confirmation_buttons"]
+                        or delivery.get('option_buttons') or delivery.get('inline_buttons')):
                     delivery["telegram_binding_id"] = current_binding_id
                     ai_response_str = json.dumps(delivery, ensure_ascii=False)
                 else:
@@ -943,17 +1010,39 @@ class TelegramAIWorker:
                 return False
 
             try:
-                if artifact is not None:
+                edited = False
+                if idx == 0 and artifact is None:
+                    edit_kwargs = {}
+                    if isinstance(chunk, dict) and chunk.get('type') == 'confirmation':
+                        edit_kwargs = {'confirmation_id': chunk['confirmation_id'],
+                                       'confirmation_labels': chunk.get('confirmation_labels')}
+                    elif isinstance(chunk, dict) and chunk.get('type') == 'inline':
+                        edit_kwargs = {'inline_keyboard': chunk['inline_keyboard']}
+                    elif isinstance(chunk, dict) and chunk.get('type') == 'options':
+                        edit_kwargs = {'option_buttons': chunk['option_buttons']}
+                    edited = self._close_progress(update_db_id,
+                                                  chunk if isinstance(chunk, str) else chunk['text'],
+                                                  **edit_kwargs)
+                if edited:
+                    pass
+                elif artifact is not None:
                     self.telegram_client.send_document(
                         chat_id, artifact["filename"], artifact["content"],
                         content_type=artifact["content_type"],
                     )
+                    if idx == 0:
+                        self._close_progress(update_db_id, 'Đã xử lý yêu cầu. File đã được gửi bên dưới.')
                 elif isinstance(chunk, dict) and chunk.get("type") == "options":
                     self.telegram_client.send_message(chat_id, chunk["text"], option_buttons=chunk["option_buttons"])
+                elif isinstance(chunk, dict) and chunk.get('type') == 'inline':
+                    self.telegram_client.send_message(chat_id, chunk['text'], inline_keyboard=chunk['inline_keyboard'])
                 elif isinstance(chunk, dict):
-                    self.telegram_client.send_message(chat_id, chunk["text"], confirmation_id=chunk["confirmation_id"])
+                    self.telegram_client.send_message(chat_id, chunk["text"], confirmation_id=chunk["confirmation_id"],
+                                                      confirmation_labels=chunk.get('confirmation_labels'))
                 else:
                     self.telegram_client.send_message(chat_id, chunk, parse_mode="")
+                if idx == 0 and artifact is None and not edited:
+                    self._close_progress(update_db_id, 'Đã xử lý yêu cầu. Kết quả được gửi ở tin tiếp theo.')
             except (TelegramDeliveryUnknownError, httpx.TimeoutException, httpx.NetworkError) as e:
                 _logger.error(
                     "Delivery unknown on chunk %s/%s for update %s (req_id tg-%s): %s",
@@ -970,6 +1059,7 @@ class TelegramAIWorker:
                     status="failed",
                     error_desc=f"Delivery unknown on chunk {idx + 1}: {e}",
                 )
+                self._close_progress(update_db_id, 'Kết quả gửi Telegram chưa rõ. Vui lòng kiểm tra tin nhắn; hệ thống không tự gửi lại.')
                 # Stop immediately; DO NOT retry automatically
                 return True
             except Exception as e:
@@ -990,6 +1080,8 @@ class TelegramAIWorker:
                 return False
 
         # All chunks confirmed delivered
+        if total_chunks == 0:
+            self._close_progress(update_db_id, 'Đã xử lý yêu cầu.')
         self._mark_delivered(update_db_id, claim_token)
         return True
 
