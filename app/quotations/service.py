@@ -222,6 +222,12 @@ class QuotationService:
             if not spec['available']:
                 raise QuotationValidationError(spec['message'])
             kind = spec['type']
+            if value is False and kind != 'boolean' and field != 'user_id':
+                result[field] = [[6, 0, []]] if kind == 'many2many' else False
+                continue
+            if value == [] and kind == 'many2many':
+                result[field] = [[6, 0, []]]
+                continue
             if kind == 'boolean':
                 if not isinstance(value, bool):
                     raise QuotationValidationError(f"{spec['label']} phải là Có hoặc Không.")
@@ -251,7 +257,8 @@ class QuotationService:
                 for record_id in value:
                     self._optional_record(spec['relation'], record_id, company_id)
                 result[field] = [[6, 0, value]]
-        if 'incoterm_location' in result and not (supplied.get('incoterm') or (existing or {}).get('incoterm')):
+        if (result.get('incoterm_location') not in (None, False)
+                and not (supplied.get('incoterm') or (existing or {}).get('incoterm'))):
             raise QuotationValidationError('Địa điểm Incoterm cần chọn Incoterm trước.')
         return result
 
@@ -270,6 +277,100 @@ class QuotationService:
             raise OdooAccessError(f'{label} không hợp lệ hoặc không thuộc công ty được phép; hãy kiểm tra/chọn lại.') from exc
         return {'id': row['id'], 'name': row.get('display_name') or row.get('name') or str(row['id']),
                 'source': 'selected' if selected_user_id is not None else 'creator'}
+
+    def optional_defaults(self, company_id: int | None = None, selected_user_id: int | None = None) -> dict:
+        """Read Odoo's company/user defaults without creating a sale order.
+
+        Only return defaults that can also be validated and sent explicitly in
+        the eventual create payload. Partner dependent defaults are deliberately
+        left to Odoo because default_get has no partner context.
+        """
+        company_id, _ = self._companies(company_id)
+        fields = [field for field in OPTIONAL_FIELDS if field not in
+                  ('user_id', 'fiscal_position_id', 'client_order_ref', 'origin')]
+        raw = self._rpc('sale.order', 'default_get', [fields], company_id)
+        items = {}
+        for field in fields:
+            if field not in raw:
+                continue
+            value = raw[field]
+            kind = OPTIONAL_FIELDS[field][1]
+            if kind == 'many2one' and type(value) is not int:
+                continue
+            if kind == 'boolean' and type(value) is not bool:
+                continue
+            if kind == 'many2many':
+                if (isinstance(value, list) and len(value) == 1
+                        and isinstance(value[0], (list, tuple)) and len(value[0]) == 3
+                        and value[0][0] == 6 and value[0][1] == 0):
+                    value = value[0][2]
+                if not isinstance(value, list) or not value:
+                    continue
+            if kind not in ('boolean', 'many2one') and value in (False, None, ''):
+                continue
+            if field == 'team_id' and selected_user_id not in (None, self.uid):
+                continue
+            try:
+                self.optional_values({field: value}, company_id)
+                spec = self.optional_spec(field, company_id)
+                if kind == 'many2one':
+                    row = self._optional_record(spec['relation'], value, company_id)
+                    label = row.get('display_name') or row.get('name')
+                elif kind == 'many2many':
+                    rows = [self._optional_record(spec['relation'], item, company_id) for item in value]
+                    label = ', '.join(row.get('display_name') or row.get('name') or '' for row in rows)
+                elif kind == 'selection':
+                    label = next(item['label'] for item in spec['options'] if item['value'] == value)
+                else:
+                    label = value
+                if label is not None:
+                    items[field] = {'value': value, 'label': label}
+            except (OdooAccessError, QuotationValidationError, StopIteration, TypeError, ValueError):
+                continue
+        return {'company_id': company_id, 'items': items}
+
+    def optional_current(self, order_id: int, company_id: int) -> dict:
+        """Read optional values from the exact saved quotation under the sale user's rights."""
+        company_id, _ = self._companies(company_id)
+        schema = self._schema('sale.order')
+        fields = [field for field in OPTIONAL_FIELDS if field in schema]
+        rows = self._rpc('sale.order', 'search_read',
+                         [[('id', '=', _id(order_id, 'order_id')), ('company_id', '=', company_id)]],
+                         company_id, fields=fields, limit=1)
+        if len(rows) != 1:
+            raise OdooAccessError('Không đọc được báo giá trong công ty được phép.')
+        items = {}
+        for field in fields:
+            value = rows[0].get(field)
+            kind, relation = OPTIONAL_FIELDS[field][1:]
+            if kind == 'boolean':
+                if type(value) is bool:
+                    items[field] = {'value': value, 'label': value}
+                continue
+            if value in (None, False, '', []):
+                continue
+            if kind == 'many2one':
+                if not isinstance(value, (list, tuple)) or len(value) < 2:
+                    continue
+                items[field] = {'value': value[0], 'label': value[1]}
+            elif kind == 'many2many':
+                if not isinstance(value, list):
+                    continue
+                try:
+                    names = [self._optional_record(relation, item, company_id).get('display_name') or ''
+                             for item in value]
+                except OdooAccessError:
+                    continue
+                if all(names):
+                    items[field] = {'value': value, 'label': ', '.join(names)}
+            elif kind == 'selection':
+                options = self.optional_spec(field, company_id)['options']
+                label = next((item['label'] for item in options if item['value'] == value), None)
+                if label:
+                    items[field] = {'value': value, 'label': label}
+            else:
+                items[field] = {'value': value, 'label': value}
+        return items
 
     def metadata(self, company_id: int | None = None) -> dict:
         company_id, allowed = self._companies(company_id)
@@ -745,7 +846,9 @@ class QuotationService:
             if name in labels:
                 continue
             label, kind, relation = OPTIONAL_FIELDS[name]
-            if kind == 'many2one':
+            if raw is False or raw == []:
+                value = None
+            elif kind == 'many2one':
                 value = self._optional_record(relation, raw, company_id).get('display_name') or str(raw)
             elif kind == 'many2many':
                 value = ', '.join(self._optional_record(relation, item, company_id).get('display_name') or str(item) for item in raw)

@@ -461,6 +461,7 @@ def test_pdf_lifecycle_edit_submit_feedback_and_grant(monkeypatch):
     odoo.order['user_id'] = [27, 'Giang']
     opened = pdf_review.open_sale_pdf(request, sale_ctx, 1, sale_scope, first_token)
     assert opened["status"] == "OK" and opened["order_id"] == 97
+    assert opened['optional_items']['user_id'] == {'value': 27, 'label': 'Giang'}
     edited = pdf_review.edit_sale_pdf(request, sale_ctx, 1, sale_scope, token=first_token, line_id=31, quantity=5)
     assert edited == {"status": "sent", "order_id": 97, "name": "S00097"}
     assert odoo.lines[31]["product_uom_qty"] == 5.0

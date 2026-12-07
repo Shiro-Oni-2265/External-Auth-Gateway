@@ -318,6 +318,8 @@ def open_sale_pdf(request, ctx, user_id: int, scope: TelegramScope, token: str) 
         return {"status": "stale", "message": f"Báo giá {order['name']} đã thay đổi kể từ bản PDF này. Hãy dùng bản PDF mới nhất."}
     if order.get("state") != "draft":
         return {"status": "locked", "message": f"Báo giá {order['name']} không còn ở trạng thái nháp nên không thể chỉnh sửa qua PDF."}
+    optional_items = QuotationService(ctx.service.client, ctx.user.odoo_uid, ctx.secret).optional_current(
+        order['id'], row.company_id)
     return {
         "status": "OK",
         "order_id": order["id"],
@@ -325,6 +327,7 @@ def open_sale_pdf(request, ctx, user_id: int, scope: TelegramScope, token: str) 
         "version": _order_version(order),
         "company_id": row.company_id,
         "lines": order["lines"],
+        "optional_items": optional_items,
     }
 
 

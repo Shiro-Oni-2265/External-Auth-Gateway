@@ -85,3 +85,33 @@ def test_optional_catalog_uses_sale_company_and_never_guesses_id(monkeypatch):
     assert result['items'][0]['id'] == 52 and result['exact_match_unique'] is True
     assert ('company_id', '=', 3) in observed[0][1]
     assert observed[0][2]['lang'] == 'vi_VN'
+
+
+def test_optional_defaults_are_read_only_and_validated(monkeypatch):
+    service = fixture_service(monkeypatch)
+    calls = []
+    def rpc(model, method, args, *a, **kw):
+        calls.append((model, method))
+        if method == 'default_get':
+            return {'team_id': 8, 'warehouse_id': False,
+                    'require_signature': True, 'require_payment': False,
+                    'picking_policy': 'direct', 'tag_ids': [[6, 0, [8]]]}
+        if method == 'check_access_rights':
+            return True
+        return [{'id': 8, 'display_name': 'Được phép'}]
+    service._rpc = rpc
+    result = service.optional_defaults(3)
+    assert result['items']['team_id'] == {'value': 8, 'label': 'Được phép'}
+    assert result['items']['require_payment'] == {'value': False, 'label': False}
+    assert result['items']['picking_policy']['label'] == 'Càng sớm càng tốt'
+    assert 'warehouse_id' not in result['items']
+    assert result['items']['tag_ids'] == {'value': [8], 'label': 'Được phép'}
+    assert all(method not in ('create', 'write') for _, method in calls)
+    assert 'team_id' not in service.optional_defaults(3, selected_user_id=27)['items']
+
+
+def test_explicit_optional_clear_is_preserved_in_create_values(monkeypatch):
+    service = fixture_service(monkeypatch)
+    assert service.optional_values({'team_id': False, 'tag_ids': [],
+                                    'client_order_ref': False}, 3) == {
+        'team_id': False, 'tag_ids': [[6, 0, []]], 'client_order_ref': False}
