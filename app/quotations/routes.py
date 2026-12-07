@@ -224,12 +224,15 @@ def salesperson(user_id: int, request: Request, selected_user_id: int | None = N
 @router.get('/optional-defaults')
 def optional_defaults(user_id: int, request: Request, company_id: int | None = None,
                       selected_user_id: int | None = None,
+                      partner_id: int | None = None, pricelist_id: int | None = None,
+                      payment_term_id: int | None = None, fiscal_position_id: int | None = None,
                       binding: TelegramScope = Depends(query_scope)):
     enabled(request)
     with authenticated_context(request, user_id, binding) as ctx:
         try:
             return QuotationService(ctx.service.client, ctx.user.odoo_uid, ctx.secret).optional_defaults(
-                company_id, selected_user_id)
+                company_id, selected_user_id, partner_id, pricelist_id, payment_term_id,
+                fiscal_position_id)
         except OdooAccessError as exc:
             raise HTTPException(403, str(exc)) from exc
         except OdooNetworkError as exc:

@@ -278,7 +278,10 @@ class QuotationService:
         return {'id': row['id'], 'name': row.get('display_name') or row.get('name') or str(row['id']),
                 'source': 'selected' if selected_user_id is not None else 'creator'}
 
-    def optional_defaults(self, company_id: int | None = None, selected_user_id: int | None = None) -> dict:
+    def optional_defaults(self, company_id: int | None = None, selected_user_id: int | None = None,
+                          partner_id: int | None = None, pricelist_id: int | None = None,
+                          payment_term_id: int | None = None,
+                          fiscal_position_id: int | None = None) -> dict:
         """Read Odoo's company/user defaults without creating a sale order.
 
         Only return defaults that can also be validated and sent explicitly in
@@ -286,9 +289,52 @@ class QuotationService:
         left to Odoo because default_get has no partner context.
         """
         company_id, _ = self._companies(company_id)
+        sale = self.salesperson(selected_user_id, company_id)
+        context = {'default_company_id': company_id, 'default_user_id': sale['id']}
+        partner = None
+        for field, model, value in (
+            ('partner_id', 'res.partner', partner_id),
+            ('pricelist_id', 'product.pricelist', pricelist_id),
+            ('payment_term_id', 'account.payment.term', payment_term_id),
+        ):
+            if value is not None:
+                record = self._record(model, value, company_id, ['id', 'property_account_position_id']
+                                      if field == 'partner_id' else ['id'])
+                if field == 'partner_id':
+                    partner = record
+                context['default_' + field] = value
+        if fiscal_position_id is not None:
+            self._optional_record('account.fiscal.position', fiscal_position_id, company_id)
+            context['default_fiscal_position_id'] = fiscal_position_id
         fields = [field for field in OPTIONAL_FIELDS if field not in
-                  ('user_id', 'fiscal_position_id', 'client_order_ref', 'origin')]
-        raw = self._rpc('sale.order', 'default_get', [fields], company_id)
+                  ('user_id', 'client_order_ref', 'origin')]
+        raw = self._rpc('sale.order', 'default_get', [fields], company_id, context=context)
+        if fiscal_position_id is not None:
+            raw['fiscal_position_id'] = fiscal_position_id
+        elif 'fiscal_position_id' not in raw and partner:
+            position = partner.get('property_account_position_id')
+            if isinstance(position, (list, tuple)) and position:
+                raw['fiscal_position_id'] = position[0]
+        company_schema = self._schema('res.company')
+        company_fields = [field for field in ('portal_confirmation_sign', 'portal_confirmation_pay')
+                          if field in company_schema]
+        company = self._record('res.company', company_id, company_id, ['id', *company_fields])
+        for order_field, setting_field in (
+            ('require_signature', 'portal_confirmation_sign'),
+            ('require_payment', 'portal_confirmation_pay'),
+        ):
+            if (order_field not in raw and setting_field in company
+                    and type(company[setting_field]) is bool):
+                raw[order_field] = company[setting_field]
+        user_schema = self._schema('res.users')
+        user_fields = [field for field in ('sale_team_id', 'property_warehouse_id') if field in user_schema]
+        user = self._rpc('res.users', 'read', [[sale['id']]], company_id, fields=user_fields)
+        if user:
+            for order_field, user_field in (('team_id', 'sale_team_id'),
+                                            ('warehouse_id', 'property_warehouse_id')):
+                relation = user[0].get(user_field)
+                if order_field not in raw and isinstance(relation, (list, tuple)) and relation:
+                    raw[order_field] = relation[0]
         items = {}
         for field in fields:
             if field not in raw:
@@ -324,7 +370,9 @@ class QuotationService:
                 else:
                     label = value
                 if label is not None:
-                    items[field] = {'value': value, 'label': label}
+                    items[field] = {'value': value, 'label': label,
+                                    'source': 'explicit' if field == 'fiscal_position_id'
+                                    and fiscal_position_id is not None else 'default'}
             except (OdooAccessError, QuotationValidationError, StopIteration, TypeError, ValueError):
                 continue
         return {'company_id': company_id, 'items': items}
