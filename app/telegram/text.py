@@ -83,7 +83,8 @@ def plain_text(text: str) -> str:
     text = text.replace("`", "")  # Unclosed delimiters in older stored delivery chunks.
     text = re.sub(r"(?m)^ {0,3}#{1,6}[ \t]+", "", text)
     text = re.sub(r"(?m)^ {0,3}>[ \t]?", "", text)
-    text = re.sub(r"(?m)^(\s*)[-*+][ \t]+", r"\1• ", text)
+    if not text.startswith('CẦN BỔ SUNG:\n'):
+        text = re.sub(r"(?m)^(\s*)[-*+][ \t]+", r"\1• ", text)
     text = re.sub(r"(?m)^\s*(?:\*{3,}|-{3,}|_{3,})\s*$", "", text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     # Placeholders may contain earlier placeholders (e.g. a URL in a Markdown link).

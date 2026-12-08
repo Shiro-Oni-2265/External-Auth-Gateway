@@ -85,3 +85,81 @@ def test_optional_catalog_uses_sale_company_and_never_guesses_id(monkeypatch):
     assert result['items'][0]['id'] == 52 and result['exact_match_unique'] is True
     assert ('company_id', '=', 3) in observed[0][1]
     assert observed[0][2]['lang'] == 'vi_VN'
+
+
+def test_optional_defaults_are_read_only_and_validated(monkeypatch):
+    service = fixture_service(monkeypatch)
+    calls = []
+    def rpc(model, method, args, *a, **kw):
+        calls.append((model, method))
+        if method == 'default_get':
+            return {'team_id': 8, 'warehouse_id': False,
+                    'require_signature': True, 'require_payment': False,
+                    'picking_policy': 'direct', 'tag_ids': [[6, 0, [8]]]}
+        if method == 'check_access_rights':
+            return True
+        return [{'id': 8, 'display_name': 'Được phép'}]
+    service._rpc = rpc
+    result = service.optional_defaults(3)
+    assert result['items']['team_id'] == {'value': 8, 'label': 'Được phép', 'source': 'default'}
+    assert result['items']['require_payment'] == {'value': False, 'label': False, 'source': 'default'}
+    assert result['items']['picking_policy']['label'] == 'Càng sớm càng tốt'
+    assert 'warehouse_id' not in result['items']
+    assert result['items']['tag_ids'] == {'value': [8], 'label': 'Được phép', 'source': 'default'}
+    assert all(method not in ('create', 'write') for _, method in calls)
+    assert 'team_id' not in service.optional_defaults(3, selected_user_id=27)['items']
+
+
+def test_explicit_optional_clear_is_preserved_in_create_values(monkeypatch):
+    service = fixture_service(monkeypatch)
+    assert service.optional_values({'team_id': False, 'tag_ids': [],
+                                    'client_order_ref': False}, 3) == {
+        'team_id': False, 'tag_ids': [[6, 0, []]], 'client_order_ref': False}
+
+
+def test_optional_defaults_use_company_settings_and_draft_context_without_create(monkeypatch):
+    service = fixture_service(monkeypatch)
+    base_schema = service._schema
+    def schema(model):
+        if model == 'res.company':
+            return {'id': {}, 'portal_confirmation_sign': {'type': 'boolean'},
+                    'portal_confirmation_pay': {'type': 'boolean'}}
+        if model == 'res.users':
+            return {'id': {}, 'name': {}, 'sale_team_id': {}, 'property_warehouse_id': {},
+                    'company_ids': {}, 'share': {}}
+        if model == 'res.partner':
+            return {'id': {}, 'property_account_position_id': {}}
+        return base_schema(model)
+    service._schema = schema
+    calls = []
+    user_defaults = {'sale_team_id': False, 'property_warehouse_id': False}
+    def rpc(model, method, args, *a, **kw):
+        calls.append((model, method, kw.get('context')))
+        if method == 'check_access_rights':
+            return True
+        if method == 'default_get':
+            return {'picking_policy': 'direct'}
+        if model == 'res.users' and method == 'read':
+            return [{'id': 29, **user_defaults}]
+        if model == 'res.company':
+            return [{'id': 3, 'portal_confirmation_sign': True,
+                     'portal_confirmation_pay': False}]
+        if model == 'res.partner':
+            return [{'id': 11, 'property_account_position_id': False}]
+        if model == 'res.users':
+            return [{'id': 29, 'name': 'Sale'}]
+        return [{'id': 8, 'display_name': 'Allowed'}]
+    service._rpc = rpc
+    result = service.optional_defaults(3, 29, 11, 5, 6)
+    assert result['items']['require_signature'] == {'value': True, 'label': True, 'source': 'default'}
+    assert result['items']['require_payment'] == {'value': False, 'label': False, 'source': 'default'}
+    assert 'team_id' not in result['items'] and 'warehouse_id' not in result['items']
+    default_context = next(ctx for model, method, ctx in calls if model == 'sale.order' and method == 'default_get')
+    assert default_context == {'default_company_id': 3, 'default_user_id': 29,
+        'default_partner_id': 11, 'default_pricelist_id': 5,
+        'default_payment_term_id': 6}
+    assert all(method not in ('create', 'write') for _, method, _ in calls)
+    user_defaults.update(sale_team_id=[8, 'Team'], property_warehouse_id=[10, 'Warehouse'])
+    with_user_defaults = service.optional_defaults(3, 29, 11, 5, 6)
+    assert with_user_defaults['items']['team_id']['value'] == 8
+    assert with_user_defaults['items']['warehouse_id']['value'] == 10

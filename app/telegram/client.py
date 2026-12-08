@@ -59,6 +59,23 @@ def normalize_agent_response(payload: Any) -> dict[str, Any]:
         for index, cid in buttons.items()
     ):
         raise ValueError("Invalid confirmation button descriptor")
+    labels = payload.get('confirmation_labels') or {}
+    if not isinstance(labels, dict) or any(
+        str(index) not in buttons or pair != ['Tạo báo giá này', 'Huỷ tạo báo giá']
+        for index, pair in labels.items()
+    ):
+        raise ValueError('Invalid quotation confirmation labels')
+    inline = payload.get('inline_buttons') or {}
+    if not isinstance(inline, dict) or any(
+        str(index) not in message_indices
+        or not isinstance(rows, list) or len(rows) != 1
+        or not isinstance(rows[0], list) or len(rows[0]) != 1
+        or not isinstance(rows[0][0], dict)
+        or rows[0][0].get('text') not in ('Bỏ qua', 'Bỏ qua mục này')
+        or not re.fullmatch(r'qskip:[0-9a-f]{24}', str(rows[0][0].get('callback_data') or ''))
+        for index, rows in inline.items()
+    ):
+        raise ValueError('Invalid quotation optional button')
     raw_option_buttons = payload.get("option_buttons", {})
     option_buttons: dict[str, list[str]] = {}
     if isinstance(raw_option_buttons, dict):
@@ -72,6 +89,8 @@ def normalize_agent_response(payload: Any) -> dict[str, Any]:
         "messages": [plain_text(message) for message in messages],
         "attachments": normalized,
         "confirmation_buttons": buttons,
+        **({'confirmation_labels': labels} if labels else {}),
+        **({'inline_buttons': inline} if inline else {}),
         **({"option_buttons": option_buttons} if option_buttons else {}),
     }
 
@@ -79,13 +98,19 @@ def normalize_agent_response(payload: Any) -> dict[str, Any]:
 def agent_delivery_chunks(delivery, split_text):
     chunks = []
     option_map = delivery.get("option_buttons") or {}
+    inline_map = delivery.get('inline_buttons') or {}
+    label_map = delivery.get('confirmation_labels') or {}
     for index, message in enumerate(delivery["messages"]):
         parts = split_text(message)
         confirmation_id = delivery["confirmation_buttons"].get(str(index))
         options = option_map.get(str(index))
         if parts and confirmation_id:
             chunks.extend(parts[:-1])
-            chunks.append({"type": "confirmation", "text": parts[-1], "confirmation_id": confirmation_id})
+            chunks.append({"type": "confirmation", "text": parts[-1], "confirmation_id": confirmation_id,
+                           **({'confirmation_labels': label_map[str(index)]} if str(index) in label_map else {})})
+        elif parts and str(index) in inline_map:
+            chunks.extend(parts[:-1])
+            chunks.append({'type': 'inline', 'text': parts[-1], 'inline_keyboard': inline_map[str(index)]})
         elif parts and options:
             chunks.extend(parts[:-1])
             chunks.append({"type": "options", "text": parts[-1], "option_buttons": options})
@@ -122,6 +147,7 @@ class TelegramClient:
         parse_mode: str = "",
         disable_web_page_preview: bool = True,
         confirmation_id: str | None = None,
+        confirmation_labels: list[str] | None = None,
         preserve_text: bool = False,
         reply_markup: dict[str, Any] | None = None,
         option_buttons: list[str] | None = None,
@@ -141,9 +167,10 @@ class TelegramClient:
         if inline_keyboard:
             payload["reply_markup"] = {"inline_keyboard": inline_keyboard}
         elif confirmation_id:
+            labels = confirmation_labels or ['Xác nhận', 'Từ chối']
             payload["reply_markup"] = {"inline_keyboard": [[
-                {"text": "Xác nhận", "callback_data": f"confirm:{confirmation_id}"},
-                {"text": "Từ chối", "callback_data": f"cancel:{confirmation_id}"},
+                {"text": labels[0], "callback_data": f"confirm:{confirmation_id}"},
+                {"text": labels[1], "callback_data": f"cancel:{confirmation_id}"},
             ]]}
         elif reply_markup is not None:
             payload["reply_markup"] = reply_markup
@@ -282,6 +309,10 @@ class TelegramClient:
         message_id: int,
         text: str,
         disable_web_page_preview: bool = True,
+        confirmation_id: str | None = None,
+        confirmation_labels: list[str] | None = None,
+        inline_keyboard: list[list[dict[str, str]]] | None = None,
+        option_buttons: list[str] | None = None,
     ) -> bool:
         if not self.bot_token:
             return False
@@ -292,13 +323,35 @@ class TelegramClient:
             "text": plain_text(text),
             "disable_web_page_preview": disable_web_page_preview,
         }
+        if confirmation_id:
+            labels = confirmation_labels or ['Xác nhận', 'Từ chối']
+            payload['reply_markup'] = {'inline_keyboard': [[
+                {'text': labels[0], 'callback_data': f'confirm:{confirmation_id}'},
+                {'text': labels[1], 'callback_data': f'cancel:{confirmation_id}'},
+            ]]}
+        elif inline_keyboard:
+            payload['reply_markup'] = {'inline_keyboard': inline_keyboard}
+        elif option_buttons:
+            payload['reply_markup'] = {'inline_keyboard': [[
+                {'text': opt, 'callback_data': _encode_option_callback(opt)}]
+                for opt in option_buttons[:4] if opt]}
         try:
             resp = httpx.post(url, json=payload, timeout=5.0)
+        except httpx.TransportError as exc:
+            raise TelegramDeliveryUnknownError("Telegram editMessageText result is unknown") from exc
+        try:
             data = resp.json()
-            return bool(data.get("ok"))
-        except Exception as e:
-            _logger.debug("Failed to editMessageText %s/%s: %s", chat_id, message_id, e)
-            return False
+        except ValueError as exc:
+            raise TelegramDeliveryUnknownError("Telegram editMessageText returned unreadable JSON") from exc
+        if not isinstance(data, dict):
+            raise TelegramDeliveryUnknownError("Telegram editMessageText returned invalid JSON")
+        if data.get("ok") or data.get('description') == 'Bad Request: message is not modified':
+            return True
+        if resp.status_code >= 500:
+            raise TelegramDeliveryUnknownError(f"Telegram editMessageText HTTP {resp.status_code} result is unknown")
+        _logger.warning("Telegram editMessageText rejected: HTTP %s, %s",
+                        resp.status_code, str(data.get('description') or 'unknown error')[:160])
+        return False
 
     def delete_message(
         self,

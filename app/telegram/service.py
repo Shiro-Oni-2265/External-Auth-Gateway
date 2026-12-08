@@ -240,6 +240,7 @@ class TelegramService:
         choice = re.fullmatch(rf"(confirm|cancel):({CONFIRMATION_ID})", data) if isinstance(data, str) else None
         legacy_quote_btn = re.fullmatch(r"(?:qe|qs|qa|qg|qr):[0-9a-f]{24}", data) if isinstance(data, str) else None
         opt_choice = data[4:].strip() if isinstance(data, str) and data.startswith("opt:") and len(data) > 4 else None
+        quote_skip = re.fullmatch(r'qskip:([0-9a-f]{24})', data) if isinstance(data, str) else None
         quote_btn = re.fullmatch(r"(qedit|qappr|qgrant|qfeed):([0-9a-f]{24})", data) if isinstance(data, str) else None
         purchase_btn = re.fullmatch(r"(pedit|pappr|pgrant|pfeed|prej):([0-9a-f]{24})", data) if isinstance(data, str) else None
         message = callback.get("message") or {}
@@ -249,6 +250,13 @@ class TelegramService:
         message_id = message.get("message_id")
         result = {"status": "ignored", "reason": "Invalid confirmation callback"}
         should_clear_keyboard = True
+        answered = False
+
+        def acknowledge():
+            nonlocal answered
+            if not answered and isinstance(callback_id, str) and callback_id:
+                self.telegram_client.answer_callback_query(callback_id)
+                answered = True
         is_private_human = (
             type(chat_id) is int
             and chat_id == actor.get("id")
@@ -261,12 +269,19 @@ class TelegramService:
             return {"status": "ignored", "reason": "Superseded quotation PDF button"}
         if choice and is_private_human:
             command, confirmation_id = choice.groups()
+            acknowledge()
             result = self.ingest_update({"update_id": update.get("update_id"), "message": {
                 "chat": chat, "from": actor, "text": f"/{command} {confirmation_id}",
             }})
         elif opt_choice and is_private_human:
+            acknowledge()
             result = self.ingest_update({"update_id": update.get("update_id"), "message": {
                 "chat": chat, "from": actor, "text": opt_choice,
+            }})
+        elif quote_skip and is_private_human:
+            acknowledge()
+            result = self.ingest_update({"update_id": update.get("update_id"), "message": {
+                "chat": chat, "from": actor, "text": '/quote_skip ' + quote_skip.group(1),
             }})
         elif quote_btn and is_private_human:
             from app.quotations.pdf_review import QuotationPdfToken
@@ -298,6 +313,7 @@ class TelegramService:
                 "qfeed": "/quote_feedback",
             }
             should_clear_keyboard = kind in ("qappr", "qgrant")
+            acknowledge()
             result = self.ingest_update({"update_id": update.get("update_id"), "message": {
                 "chat": chat, "from": actor, "text": f"{cmd_map[kind]} {qtoken}",
             }}, _from_quote_callback=True)
@@ -311,11 +327,11 @@ class TelegramService:
                 "prej": "/purchase_reject",
             }
             should_clear_keyboard = kind in ("pappr", "pgrant", "prej")
+            acknowledge()
             result = self.ingest_update({"update_id": update.get("update_id"), "message": {
                 "chat": chat, "from": actor, "text": f"{cmd_map[kind]} {ptoken}",
             }})
-        if isinstance(callback_id, str) and callback_id:
-            self.telegram_client.answer_callback_query(callback_id)
+        acknowledge()
         if (
             should_clear_keyboard
             and result["status"] == "ok"
@@ -914,7 +930,12 @@ class TelegramService:
                 if isinstance(chunk, str):
                     self.telegram_client.send_message(chat_id, chunk, parse_mode="")
                 elif chunk["type"] == "confirmation":
-                    self.telegram_client.send_message(chat_id, chunk["text"], confirmation_id=chunk["confirmation_id"])
+                    self.telegram_client.send_message(chat_id, chunk["text"], confirmation_id=chunk["confirmation_id"],
+                                                      confirmation_labels=chunk.get('confirmation_labels'))
+                elif chunk['type'] == 'inline':
+                    self.telegram_client.send_message(chat_id, chunk['text'], inline_keyboard=chunk['inline_keyboard'])
+                elif chunk['type'] == 'options':
+                    self.telegram_client.send_message(chat_id, chunk['text'], option_buttons=chunk['option_buttons'])
                 else:
                     self._send_ai_attachment(
                         user_id, telegram_user_id, chat_id, binding_id, chunk["artifact_id"]

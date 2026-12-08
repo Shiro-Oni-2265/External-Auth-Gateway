@@ -167,6 +167,8 @@ class QuotationService:
         domain = []
         if model == 'res.users':
             domain.append(('company_ids', 'in', [company_id]))
+            if 'share' in schema:
+                domain.append(('share', '=', False))
         elif 'company_id' in schema:
             domain += ['|', ('company_id', '=', False), ('company_id', '=', company_id)]
         if 'active' in schema:
@@ -220,6 +222,12 @@ class QuotationService:
             if not spec['available']:
                 raise QuotationValidationError(spec['message'])
             kind = spec['type']
+            if value is False and kind != 'boolean' and field != 'user_id':
+                result[field] = [[6, 0, []]] if kind == 'many2many' else False
+                continue
+            if value == [] and kind == 'many2many':
+                result[field] = [[6, 0, []]]
+                continue
             if kind == 'boolean':
                 if not isinstance(value, bool):
                     raise QuotationValidationError(f"{spec['label']} phải là Có hoặc Không.")
@@ -249,9 +257,168 @@ class QuotationService:
                 for record_id in value:
                     self._optional_record(spec['relation'], record_id, company_id)
                 result[field] = [[6, 0, value]]
-        if 'incoterm_location' in result and not (supplied.get('incoterm') or (existing or {}).get('incoterm')):
+        if (result.get('incoterm_location') not in (None, False)
+                and not (supplied.get('incoterm') or (existing or {}).get('incoterm'))):
             raise QuotationValidationError('Địa điểm Incoterm cần chọn Incoterm trước.')
         return result
+
+    def salesperson(self, selected_user_id: int | None = None, company_id: int | None = None) -> dict:
+        """Resolve a sale user under the authenticated Odoo identity and company."""
+        company_id, _ = self._companies(company_id)
+        odoo_uid = _id(self.uid, 'Odoo user ID của người tạo')
+        target = _id(selected_user_id, 'Nhân viên sales') if selected_user_id is not None else odoo_uid
+        spec = self.optional_spec('user_id', company_id)
+        if not spec['available']:
+            raise QuotationValidationError(spec['message'])
+        try:
+            row = self._optional_record('res.users', target, company_id)
+        except OdooAccessError as exc:
+            label = 'Nhân viên sales đã chọn' if selected_user_id is not None else 'Tài khoản Odoo của người tạo'
+            raise OdooAccessError(f'{label} không hợp lệ hoặc không thuộc công ty được phép; hãy kiểm tra/chọn lại.') from exc
+        return {'id': row['id'], 'name': row.get('display_name') or row.get('name') or str(row['id']),
+                'source': 'selected' if selected_user_id is not None else 'creator'}
+
+    def optional_defaults(self, company_id: int | None = None, selected_user_id: int | None = None,
+                          partner_id: int | None = None, pricelist_id: int | None = None,
+                          payment_term_id: int | None = None,
+                          fiscal_position_id: int | None = None) -> dict:
+        """Read Odoo's company/user defaults without creating a sale order.
+
+        Only return defaults that can also be validated and sent explicitly in
+        the eventual create payload. Read safe company and user defaults when
+        default_get omits them.
+        """
+        company_id, _ = self._companies(company_id)
+        sale = self.salesperson(selected_user_id, company_id)
+        context = {'default_company_id': company_id, 'default_user_id': sale['id']}
+        partner = None
+        for field, model, value in (
+            ('partner_id', 'res.partner', partner_id),
+            ('pricelist_id', 'product.pricelist', pricelist_id),
+            ('payment_term_id', 'account.payment.term', payment_term_id),
+        ):
+            if value is not None:
+                record = self._record(model, value, company_id, ['id', 'property_account_position_id']
+                                      if field == 'partner_id' else ['id'])
+                if field == 'partner_id':
+                    partner = record
+                context['default_' + field] = value
+        if fiscal_position_id is not None:
+            self._optional_record('account.fiscal.position', fiscal_position_id, company_id)
+            context['default_fiscal_position_id'] = fiscal_position_id
+        fields = [field for field in OPTIONAL_FIELDS if field not in
+                  ('user_id', 'client_order_ref', 'origin')]
+        raw = self._rpc('sale.order', 'default_get', [fields], company_id, context=context)
+        if fiscal_position_id is not None:
+            raw['fiscal_position_id'] = fiscal_position_id
+        elif 'fiscal_position_id' not in raw and partner:
+            position = partner.get('property_account_position_id')
+            if isinstance(position, (list, tuple)) and position:
+                raw['fiscal_position_id'] = position[0]
+        company_schema = self._schema('res.company')
+        company_fields = [field for field in ('portal_confirmation_sign', 'portal_confirmation_pay')
+                          if field in company_schema]
+        company = self._record('res.company', company_id, company_id, ['id', *company_fields])
+        for order_field, setting_field in (
+            ('require_signature', 'portal_confirmation_sign'),
+            ('require_payment', 'portal_confirmation_pay'),
+        ):
+            if (order_field not in raw and setting_field in company
+                    and type(company[setting_field]) is bool):
+                raw[order_field] = company[setting_field]
+        user_schema = self._schema('res.users')
+        user_fields = [field for field in ('sale_team_id', 'property_warehouse_id') if field in user_schema]
+        user = self._rpc('res.users', 'read', [[sale['id']]], company_id, fields=user_fields)
+        if user:
+            for order_field, user_field in (('team_id', 'sale_team_id'),
+                                            ('warehouse_id', 'property_warehouse_id')):
+                relation = user[0].get(user_field)
+                if order_field not in raw and isinstance(relation, (list, tuple)) and relation:
+                    raw[order_field] = relation[0]
+        items = {}
+        for field in fields:
+            if field not in raw:
+                continue
+            value = raw[field]
+            kind = OPTIONAL_FIELDS[field][1]
+            if kind == 'many2one' and type(value) is not int:
+                continue
+            if kind == 'boolean' and type(value) is not bool:
+                continue
+            if kind == 'many2many':
+                if (isinstance(value, list) and len(value) == 1
+                        and isinstance(value[0], (list, tuple)) and len(value[0]) == 3
+                        and value[0][0] == 6 and value[0][1] == 0):
+                    value = value[0][2]
+                if not isinstance(value, list) or not value:
+                    continue
+            if kind not in ('boolean', 'many2one') and value in (False, None, ''):
+                continue
+            if field == 'team_id' and selected_user_id not in (None, self.uid):
+                continue
+            try:
+                self.optional_values({field: value}, company_id)
+                spec = self.optional_spec(field, company_id)
+                if kind == 'many2one':
+                    row = self._optional_record(spec['relation'], value, company_id)
+                    label = row.get('display_name') or row.get('name')
+                elif kind == 'many2many':
+                    rows = [self._optional_record(spec['relation'], item, company_id) for item in value]
+                    label = ', '.join(row.get('display_name') or row.get('name') or '' for row in rows)
+                elif kind == 'selection':
+                    label = next(item['label'] for item in spec['options'] if item['value'] == value)
+                else:
+                    label = value
+                if label is not None:
+                    items[field] = {'value': value, 'label': label,
+                                    'source': 'explicit' if field == 'fiscal_position_id'
+                                    and fiscal_position_id is not None else 'default'}
+            except (OdooAccessError, QuotationValidationError, StopIteration, TypeError, ValueError):
+                continue
+        return {'company_id': company_id, 'items': items}
+
+    def optional_current(self, order_id: int, company_id: int) -> dict:
+        """Read optional values from the exact saved quotation under the sale user's rights."""
+        company_id, _ = self._companies(company_id)
+        schema = self._schema('sale.order')
+        fields = [field for field in OPTIONAL_FIELDS if field in schema]
+        rows = self._rpc('sale.order', 'search_read',
+                         [[('id', '=', _id(order_id, 'order_id')), ('company_id', '=', company_id)]],
+                         company_id, fields=fields, limit=1)
+        if len(rows) != 1:
+            raise OdooAccessError('Không đọc được báo giá trong công ty được phép.')
+        items = {}
+        for field in fields:
+            value = rows[0].get(field)
+            kind, relation = OPTIONAL_FIELDS[field][1:]
+            if kind == 'boolean':
+                if type(value) is bool:
+                    items[field] = {'value': value, 'label': value}
+                continue
+            if value in (None, False, '', []):
+                continue
+            if kind == 'many2one':
+                if not isinstance(value, (list, tuple)) or len(value) < 2:
+                    continue
+                items[field] = {'value': value[0], 'label': value[1]}
+            elif kind == 'many2many':
+                if not isinstance(value, list):
+                    continue
+                try:
+                    names = [self._optional_record(relation, item, company_id).get('display_name') or ''
+                             for item in value]
+                except OdooAccessError:
+                    continue
+                if all(names):
+                    items[field] = {'value': value, 'label': ', '.join(names)}
+            elif kind == 'selection':
+                options = self.optional_spec(field, company_id)['options']
+                label = next((item['label'] for item in options if item['value'] == value), None)
+                if label:
+                    items[field] = {'value': value, 'label': label}
+            else:
+                items[field] = {'value': value, 'label': value}
+        return items
 
     def metadata(self, company_id: int | None = None) -> dict:
         company_id, allowed = self._companies(company_id)
@@ -588,7 +755,14 @@ class QuotationService:
         if not isinstance(custom_input, dict):
             raise QuotationValidationError("custom_fields phải là một object.")
         values.update(self._custom('sale.order', custom_input, company_id))
-        values.update(self.optional_values(payload.get('optional_fields', {}), company_id, payload))
+        optional = payload.get('optional_fields', {})
+        if not isinstance(optional, dict):
+            raise QuotationValidationError('optional_fields phải là một object.')
+        optional = dict(optional)
+        selected_sale = _id(optional['user_id'], 'Nhân viên sales') if 'user_id' in optional else None
+        sale = self.salesperson(selected_sale, company_id)
+        optional['user_id'] = sale['id']
+        values.update(self.optional_values(optional, company_id, payload))
         if not raw_lines:
             missing.append("lines")
         commands, preview_lines, normalized_lines = [], [], []
@@ -681,13 +855,13 @@ class QuotationService:
                     and name not in ('partner_invoice_id', 'partner_shipping_id', 'currency_id')):
                 missing.append(f"custom_fields.{name}" if name.startswith("x_") else name)
         values["order_line"] = commands
-        normalized = dict(payload, company_id=company_id)
+        normalized = dict(payload, company_id=company_id, optional_fields=optional)
         # Preserve blanks; only technical context and explicitly requested data are frozen.
         normalized.update({k: v for k, v in values.items() if k in BASE_ORDER_FIELDS and (v is not False or k in payload.get('optional_fields', {}))})
         normalized['custom_fields'] = dict(custom_input)
         if len(normalized_lines) == len(raw_lines):
             normalized["lines"] = normalized_lines
-        fields = self.preview_fields(payload, values, company_id, meta)
+        fields = self.preview_fields(normalized, values, company_id, meta)
         return {"status": "needs_information" if missing else "ready", "payload": normalized,
                 "missing_fields": list(dict.fromkeys(missing)), "values": values, "metadata": meta,
                 "preview": {"fields": fields, "customer": partner.get("display_name") if partner else None,
@@ -720,7 +894,9 @@ class QuotationService:
             if name in labels:
                 continue
             label, kind, relation = OPTIONAL_FIELDS[name]
-            if kind == 'many2one':
+            if raw is False or raw == []:
+                value = None
+            elif kind == 'many2one':
                 value = self._optional_record(relation, raw, company_id).get('display_name') or str(raw)
             elif kind == 'many2many':
                 value = ', '.join(self._optional_record(relation, item, company_id).get('display_name') or str(item) for item in raw)
@@ -817,6 +993,8 @@ class QuotationService:
             differences.append("company_id")
         if values.get('pricelist_id') and _m2o(result.get('pricelist_id')) != values['pricelist_id']:
             differences.append('pricelist_id')
+        if _m2o(result.get('user_id')) != values['user_id']:
+            differences.append('user_id')
         for name, supplied in payload.get('optional_fields', {}).items():
             actual = result.get(name)
             if OPTIONAL_FIELDS[name][1] == 'many2one':

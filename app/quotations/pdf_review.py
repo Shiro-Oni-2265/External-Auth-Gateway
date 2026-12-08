@@ -318,6 +318,8 @@ def open_sale_pdf(request, ctx, user_id: int, scope: TelegramScope, token: str) 
         return {"status": "stale", "message": f"Báo giá {order['name']} đã thay đổi kể từ bản PDF này. Hãy dùng bản PDF mới nhất."}
     if order.get("state") != "draft":
         return {"status": "locked", "message": f"Báo giá {order['name']} không còn ở trạng thái nháp nên không thể chỉnh sửa qua PDF."}
+    optional_items = QuotationService(ctx.service.client, ctx.user.odoo_uid, ctx.secret).optional_current(
+        order['id'], row.company_id)
     return {
         "status": "OK",
         "order_id": order["id"],
@@ -325,6 +327,7 @@ def open_sale_pdf(request, ctx, user_id: int, scope: TelegramScope, token: str) 
         "version": _order_version(order),
         "company_id": row.company_id,
         "lines": order["lines"],
+        "optional_items": optional_items,
     }
 
 
@@ -488,16 +491,19 @@ def edit_sale_pdf(
 
 
 def _find_approver_uids(adapter: QuotationApproval, state: dict[str, Any]) -> set[int]:
-    uids: set[int] = set()
     approved = {entry["rule_id"][0] for entry in state.get("entries") or []
                 if entry.get("approved") is True and entry.get("rule_id")}
     remaining = [rule for rule in state.get("rules") or [] if rule["id"] not in approved]
     if not remaining:
-        return uids
+        return set()
     order = min(int(rule.get("notification_order") or 1) for rule in remaining)
-    for rule in remaining:
-        if int(rule.get("notification_order") or 1) != order:
-            continue
+    return _approver_uids_for_rules(adapter, [rule for rule in remaining
+                                              if int(rule.get('notification_order') or 1) == order])
+
+
+def _approver_uids_for_rules(adapter, rules) -> set[int]:
+    uids: set[int] = set()
+    for rule in rules:
         for uid in rule.get("approver_ids") or []:
             if isinstance(uid, int):
                 uids.add(uid)
@@ -544,18 +550,32 @@ def _deliver_pending_approval_pdfs(request, ctx, adapter, state, order,
     """Send only the current Studio step, reusing confirmed deliveries on retries."""
     settings = request.app.state.settings
     sf = request.app.state.session_factory
+    approved = {entry['rule_id'][0] for entry in state.get('entries') or []
+                if entry.get('approved') is True and entry.get('rule_id')}
+    remaining = [rule for rule in state.get('rules') or [] if rule['id'] not in approved]
+    current_order = min((int(rule.get('notification_order') or 1) for rule in remaining), default=None)
     approver_uids = _find_approver_uids(adapter, state)
+    later_uids = _approver_uids_for_rules(adapter, [rule for rule in remaining
+        if current_order is not None and int(rule.get('notification_order') or 1) > current_order]) - approver_uids
     delivered_count = uncertain_count = 0
+    delivered_names: list[str] = []
+    uncertain_names: list[str] = []
     missing_names: list[str] = []
     failed_names: list[str] = []
-    if not settings.TELEGRAM_BOT_TOKEN or not approver_uids:
-        return delivered_count, uncertain_count, missing_names, failed_names
+    later_names: list[str] = []
+    if not approver_uids:
+        return delivered_count, uncertain_count, missing_names, failed_names, delivered_names, later_names, uncertain_names
     try:
-        people = adapter.call("res.users", "search_read", [[("id", "in", sorted(approver_uids))]],
-                              fields=["id", "name"], limit=len(approver_uids))
+        all_uids = approver_uids | later_uids
+        people = adapter.call("res.users", "search_read", [[("id", "in", sorted(all_uids))]],
+                              fields=["id", "name"], limit=len(all_uids))
         names = {person["id"]: person["name"] for person in people}
     except OdooError:
         names = {}
+    later_names = [names.get(uid, f'Odoo #{uid}') for uid in sorted(later_uids)]
+    if not settings.TELEGRAM_BOT_TOKEN:
+        failed_names = [names.get(uid, f'Odoo #{uid}') for uid in sorted(approver_uids)]
+        return delivered_count, uncertain_count, missing_names, failed_names, delivered_names, later_names, uncertain_names
     try:
         filename, pdf_bytes = render_quotation_pdf(ctx, order)
         client = TelegramClient(settings.TELEGRAM_BOT_TOKEN)
@@ -574,9 +594,13 @@ def _deliver_pending_approval_pdfs(request, ctx, adapter, state, order,
         linked_uids = {person.odoo_uid for person, connection in targets
                        if connection.binding_id and connection.private_chat_id}
         missing_names = [names.get(uid, f"Odoo #{uid}") for uid in sorted(approver_uids - linked_uids)]
+        seen_user_ids: set[int] = set()
         for approver_user, tg_conn in targets:
             if not tg_conn.binding_id or not tg_conn.private_chat_id:
                 continue
+            if approver_user.id in seen_user_ids:
+                continue
+            seen_user_ids.add(approver_user.id)
             try:
                 if not _can_receive_approval(settings, sf, approver_user,
                                              order["id"], _m2o(order["company_id"]), state):
@@ -595,8 +619,10 @@ def _deliver_pending_approval_pdfs(request, ctx, adapter, state, order,
                 if previous:
                     if previous.message_id is not None:
                         delivered_count += 1
+                        delivered_names.append(names.get(approver_user.odoo_uid, f'Odoo #{approver_user.odoo_uid}'))
                     else:
                         uncertain_count += 1
+                        uncertain_names.append(names.get(approver_user.odoo_uid, f'Odoo #{approver_user.odoo_uid}'))
                     continue
                 appr_token = secrets.token_hex(12)
                 db.add(QuotationPdfToken(
@@ -623,6 +649,7 @@ def _deliver_pending_approval_pdfs(request, ctx, adapter, state, order,
                 )
                 mark_pdf_token_delivered(sf, appr_token, sent)
                 delivered_count += 1
+                delivered_names.append(names.get(approver_user.odoo_uid, f'Odoo #{approver_user.odoo_uid}'))
             except Exception as exc:
                 if isinstance(exc, TelegramError) and not isinstance(exc, TelegramDeliveryUnknownError):
                     with sf() as db:
@@ -631,11 +658,14 @@ def _deliver_pending_approval_pdfs(request, ctx, adapter, state, order,
                     failed_names.append(names.get(approver_user.odoo_uid, f"Odoo #{approver_user.odoo_uid}"))
                 else:
                     uncertain_count += 1
+                    uncertain_names.append(names.get(approver_user.odoo_uid, f'Odoo #{approver_user.odoo_uid}'))
                 logger.warning("Could not deliver approval PDF to approver %s: %s",
                                approver_user.id, type(exc).__name__)
     except Exception as exc:
         logger.warning("Could not render PDF for approver delivery: %s", type(exc).__name__)
-    return delivered_count, uncertain_count, missing_names, failed_names
+        failed_names.extend(names.get(uid, f'Odoo #{uid}') for uid in sorted(approver_uids)
+                            if names.get(uid, f'Odoo #{uid}') not in delivered_names + missing_names + failed_names)
+    return delivered_count, uncertain_count, missing_names, failed_names, delivered_names, later_names, uncertain_names
 
 
 def submit_pdf_approval(request, ctx, user_id: int, scope: TelegramScope, token: str) -> dict[str, Any]:
@@ -695,23 +725,32 @@ def submit_pdf_approval(request, ctx, user_id: int, scope: TelegramScope, token:
         db.query(QuotationApprovalReview).filter_by(key=key, operation_id=op_id).update({"verified": 1})
         db.commit()
 
-    delivered_count, uncertain_count, missing_names, failed_names = _deliver_pending_approval_pdfs(
+    delivered_count, uncertain_count, missing_names, failed_names, delivered_names, later_names, uncertain_names = _deliver_pending_approval_pdfs(
         request, ctx, adapter, state, refreshed, user_id, scope.chat_id,
         scope.telegram_binding_id, ctx.user.name,
     )
 
-    suffix = (
-        f" Đã gửi PDF cần duyệt tới {delivered_count} cấp trên qua Telegram."
-        if delivered_count
-        else " Yêu cầu đã lưu trên Odoo; chưa xác nhận gửi PDF cho người duyệt qua Telegram."
-    )
+    lines = [f"Yêu cầu duyệt báo giá {refreshed['name']} đã được ghi trên Odoo."]
+    if len(delivered_names) == 1:
+        lines.append(f"Đã gửi báo giá {refreshed['name']} cho người phê duyệt: {delivered_names[0]} qua Telegram.")
+    elif delivered_names:
+        lines.append(f"Đã gửi báo giá {refreshed['name']} cho người phê duyệt qua Telegram:")
+        lines.extend('- ' + name for name in delivered_names)
+    else:
+        lines.append('Hiện chưa xác nhận gửi PDF cho người phê duyệt qua Telegram.')
     if uncertain_count:
-        suffix += f" Có {uncertain_count} lượt gửi chưa xác định kết quả; không tự gửi trùng PDF."
+        lines.append('Chưa xác định được kết quả gửi PDF cho người phê duyệt; hệ thống không tự gửi trùng:')
+        lines.extend('- ' + name for name in uncertain_names)
     if missing_names:
-        suffix += " Chưa liên kết Telegram: " + ", ".join(missing_names) + "."
+        lines.append('Người phê duyệt chưa liên kết Telegram:')
+        lines.extend('- ' + name for name in missing_names)
     if failed_names:
-        suffix += " Gửi Telegram thất bại: " + ", ".join(failed_names) + "."
-    return {"status": "sent", "message": f"Đã gửi yêu cầu duyệt nội bộ cho báo giá {refreshed['name']}.{suffix}"}
+        lines.append('Gửi PDF Telegram thất bại hoặc chưa xác minh được:')
+        lines.extend('- ' + name for name in failed_names)
+    if later_names:
+        lines.append('Người phê duyệt ở bước sau, chưa đến lượt gửi:')
+        lines.extend('- ' + name for name in later_names)
+    return {"status": "sent", "message": '\n'.join(lines)}
 
 
 def open_approval_pdf(request, ctx, user_id: int, scope: TelegramScope, token: str) -> dict[str, Any]:
@@ -1136,7 +1175,7 @@ def decide_approval_pdf(
             with sf() as db:
                 requester = db.get(User, row.requester_user_id) if row.requester_user_id else None
                 requester_name = requester.name if requester else "người gửi"
-            next_stage_count, _, _, _ = _deliver_pending_approval_pdfs(
+            next_stage_count, _, _, _, _, _, _ = _deliver_pending_approval_pdfs(
                 request, ctx, adapter, result_state, refreshed,
                 row.requester_user_id, row.requester_chat_id,
                 row.requester_binding_id, requester_name,

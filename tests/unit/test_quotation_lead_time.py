@@ -13,6 +13,7 @@ from app.db import create_sqlite_engine
 from app.models import Base
 from app.quotations import jobs
 from app.quotations.service import QuotationService, QuotationValidationError
+from app.odoo.client import OdooAccessError
 from app.reporting.schemas import TelegramScope
 
 
@@ -29,16 +30,22 @@ class QuotationFixture(QuotationService):
 
     def _schema(self, model):
         fields = {
-            'sale.order': {'company_id': 'many2one', 'partner_id': 'many2one', 'currency_id': 'many2one', 'origin': 'char'},
+            'sale.order': {'company_id': 'many2one', 'partner_id': 'many2one', 'currency_id': 'many2one', 'origin': 'char', 'user_id': 'many2one'},
             'sale.order.line': {'product_id': 'many2one', 'name': 'char', 'product_uom_qty': 'float', 'product_uom_id': 'many2one', 'price_unit': 'float', 'tax_id': 'many2many', 'customer_lead': 'float'},
+            'res.users': {'id': 'integer', 'name': 'char', 'display_name': 'char', 'company_ids': 'many2many', 'active': 'boolean', 'share': 'boolean'},
         }[model]
-        relations = {'product_id': 'product.product', 'company_id': 'res.company', 'partner_id': 'res.partner', 'currency_id': 'res.currency', 'product_uom_id': 'uom.uom'}
+        relations = {'product_id': 'product.product', 'company_id': 'res.company', 'partner_id': 'res.partner', 'currency_id': 'res.currency', 'product_uom_id': 'uom.uom', 'user_id': 'res.users'}
         return {name: {'type': kind, 'required': name == 'customer_lead', 'readonly': False, 'string': name, 'relation': relations.get(name)} for name, kind in fields.items()}
 
     def _rpc(self, model, method, args, company_id=None, **kwargs):
         self.calls.append((model, method, copy.deepcopy(args)))
         if method == 'default_get':
             return {}
+        if method == 'check_access_rights':
+            return True
+        if method == 'search_read' and model == 'res.users':
+            selected = next(value for field, _op, value in args[0] if field == 'id')
+            return [{'id': selected, 'name': 'Sale', 'display_name': 'Sale'}] if selected == self.uid else []
         if method == 'address_get':
             return {'invoice': 1, 'delivery': 1}
         if method == 'create' and model == 'sale.order':
@@ -54,6 +61,7 @@ class QuotationFixture(QuotationService):
     def _readback(self, order_id, company_id):
         values = next(args[0] for model, method, args in self.calls if method == 'create')
         return {'id': order_id, 'state': 'draft', 'partner_id': [values['partner_id'], 'Customer'], 'company_id': [company_id, 'Company'],
+                'user_id': [values['user_id'], 'Sale'],
                 'lines': [dict(values['order_line'][0][2], product_id=[2, 'Product'], product_uom_id=[3, 'Unit'], tax_id=[])]}
 
 
@@ -104,7 +112,7 @@ def test_delivery_duration_is_supported_and_frozen(payload, days):
     assert result['payload']['lines'][0]['customer_lead'] == days
     assert result['preview']['lines'][0]['customer_lead'] == days
     assert not result['metadata']['models']['sale.order.line']['unsupported_required_fields']
-    assert all(method in {'default_get', 'address_get'} for _, method, _ in service.calls)
+    assert all(method in {'default_get', 'address_get', 'check_access_rights', 'search_read'} for _, method, _ in service.calls)
 
 
 @pytest.mark.parametrize('days', ['2026-11-03', '10 ngày', -1, True, float('nan'), float('inf')])
@@ -148,6 +156,67 @@ def test_create_serializes_and_checks_duration(payload):
     assert len(creates) == 1
     assert creates[0][0]['order_line'][0][2]['customer_lead'] == 10
     assert result['verification'] == 'matched'
+
+
+class SaleUserFixture(QuotationFixture):
+    def __init__(self):
+        super().__init__()
+        self.uid = 29  # Odoo ID for the authenticated creator, not the Gateway ID.
+
+    def _rpc(self, model, method, args, company_id=None, **kwargs):
+        if model == 'res.users' and method == 'search_read':
+            selected = next(value for field, _op, value in args[0] if field == 'id')
+            self.calls.append((model, method, copy.deepcopy(args)))
+            names = {29: 'Trúc', 27: 'Giang'}
+            return [{'id': selected, 'name': names[selected], 'display_name': names[selected]}] if selected in names else []
+        return super()._rpc(model, method, args, company_id, **kwargs)
+
+
+def test_creator_sale_is_frozen_in_preview_create_and_readback(payload):
+    service = SaleUserFixture()
+    prepared = service.prepare(payload)
+    assert prepared['payload']['optional_fields']['user_id'] == 29
+    assert prepared['values']['user_id'] == 29
+    assert any(field['name'] == 'user_id' and field['value'] == 'Trúc'
+               for field in prepared['preview']['fields'])
+    result = service.create('op_sale_creator', payload)
+    created = next(args[0] for model, method, args in service.calls if model == 'sale.order' and method == 'create')
+    assert created['user_id'] == 29
+    assert result['verification'] == 'matched'
+
+
+def test_explicit_valid_sale_is_preserved_and_invalid_sale_blocks_create(payload):
+    service = SaleUserFixture()
+    payload['optional_fields'] = {'user_id': 27}
+    assert service.prepare(payload)['values']['user_id'] == 27
+    assert service.create('op_sale_selected', payload)['verification'] == 'matched'
+    created = next(args[0] for model, method, args in service.calls if model == 'sale.order' and method == 'create')
+    assert created['user_id'] == 27
+    invalid = SaleUserFixture()
+    payload['optional_fields'] = {'user_id': 999}
+    with pytest.raises(OdooAccessError, match='chọn lại'):
+        invalid.create('op_sale_invalid', payload)
+    assert not any(method == 'create' for _, method, _ in invalid.calls)
+    payload['optional_fields'] = {'user_id': None}
+    with pytest.raises(QuotationValidationError):
+        invalid.prepare(payload)
+
+
+def test_missing_creator_identity_and_mismatched_readback_are_not_silently_accepted(payload):
+    missing = SaleUserFixture()
+    missing.uid = None
+    with pytest.raises(QuotationValidationError, match='Odoo user ID'):
+        missing.create('op_sale_no_identity', payload)
+    assert not any(method == 'create' for _, method, _ in missing.calls)
+
+    class ChangedOnReadback(SaleUserFixture):
+        def _readback(self, order_id, company_id):
+            result = super()._readback(order_id, company_id)
+            result['user_id'] = [27, 'Giang']
+            return result
+    result = ChangedOnReadback().create('op_sale_mismatch', payload)
+    assert result['verification'] == 'check_required'
+    assert 'user_id' in result['differences']
 
 
 def test_odoo19_uses_tax_ids_in_create_and_readback(payload):
@@ -259,10 +328,12 @@ def test_execution_outbox_persists_result_and_never_replays(payload, monkeypatch
     ctx = SimpleNamespace(user=SimpleNamespace(tenant='https://odoo.invalid', database='fixture', odoo_uid=1), service=SimpleNamespace(client=None), secret='fixture')
     calls = []
     class Fixture(QuotationFixture):
-        def create(self, op_id, data, on_created=None):
+        def create(self, op_id, data, on_created=None, on_create_started=None):
             calls.append(op_id)
             if fails:
                 raise QuotationValidationError('Invalid field: tax_id')
+            if on_create_started:
+                on_create_started()
             if on_created:
                 on_created(99, 1)
             return {'id': 99, 'name': 'S0099', 'state': 'draft', 'verification': 'matched'}

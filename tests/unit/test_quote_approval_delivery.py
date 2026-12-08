@@ -173,8 +173,30 @@ def test_one_missing_link_does_not_block_linked_approver(monkeypatch):
     assert '1' in result['message']
     assert send.call_count == 1
     assert send.call_args.args[0] == 111
+    assert 'Đã gửi báo giá S00097 cho người phê duyệt: Approver 11 qua Telegram.' in result['message']
+    assert 'Người phê duyệt chưa liên kết Telegram:\n- Approver 12' in result['message']
+    assert 'Đã gửi báo giá S00097 cho người phê duyệt: Approver 12' not in result['message']
     with sf() as db:
         assert db.query(QuotationPdfToken).filter_by(role='approver').count() == 1
+
+
+def test_partial_delivery_and_later_approval_stage_are_reported_separately(monkeypatch):
+    from app.telegram.client import BotBlockedError
+
+    sf, request, body, adapter, send = environment(monkeypatch, linked=[11, 12, 13])
+    adapter.state['rules'][0]['approver_ids'] = [11, 12]
+    adapter.state['rules'].append({'id': 15, 'approver_ids': [13],
+                                  'notification_order': 2, 'approval_group_id': False})
+    send.side_effect = [{'message_id': 90}, BotBlockedError('blocked')]
+    result = routes.approval_submit(1, body, request)
+    assert result['status'] == 'sent'
+    assert send.call_count == 2
+    assert 'Đã gửi báo giá S00097 cho người phê duyệt: Approver 11 qua Telegram.' in result['message']
+    assert 'Gửi PDF Telegram thất bại hoặc chưa xác minh được:\n- Approver 12' in result['message']
+    assert 'Người phê duyệt ở bước sau, chưa đến lượt gửi:\n- Approver 13' in result['message']
+    with sf() as db:
+        rows = db.query(QuotationPdfToken).filter_by(role='approver').all()
+        assert len([row for row in rows if row.message_id is not None]) == 1
 
 
 def test_known_telegram_failure_retries_without_second_odoo_request(monkeypatch):
